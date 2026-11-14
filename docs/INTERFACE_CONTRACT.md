@@ -1,46 +1,87 @@
-# 虚实接口契约规范 (Interface Contract)
+# 接口契约（v3）
 
-## 1. 坐标系转换约定
+训练侧 `Haique27_RL` 与机载侧 `/home/wang/桌面/DRONE_Workspace` 的数据合同，与机载侧 `haique_interfaces` 包的消息定义及 `policy_runner_node` 的发布语义一致；两侧同步修改。
 
-* **ROS 2 & Isaac Lab**: **FLU 坐标系** (X-前, Y-左, Z-上)。
-* **PX4 原生内部**: **FRD 坐标系** (X-前, Y-右, Z-下)。
+## 1. 坐标系与四元数
 
-### 转换公式
-对于机体角速度向量 $\boldsymbol{\omega} = [\omega_x, \omega_y, \omega_z]^T$：
-$$\boldsymbol{\omega}_{FRD} = \begin{bmatrix} 1 & 0 & 0 \\ 0 & -1 & 0 \\ 0 & 0 & -1 \end{bmatrix} \boldsymbol{\omega}_{FLU} = [\omega_x, -\omega_y, -\omega_z]^T$$
+- FLU：Isaac Lab、ROS 2、策略输入输出，X 前、Y 左、Z 上。
+- FRD：PX4 内部与 `/fmu/*`，X 前、Y 右、Z 下。
 
-对于归一化推力 $\tau_{cmd} \in [0, 1]$：
-* PX4 `vehicle_rates_setpoint` 的 `thrust_body` 向量定义在 FRD 体系下（推力向上指向负 Z 轴）：
-  $$\mathbf{F}_{FRD} = [0.0, 0.0, -\tau_{cmd}]^T$$
+机体系角速度 FLU→FRD：ω_FRD = [ωx, -ωy, -ωz]^T，矩阵为 diag(1, -1, -1)。
 
----
+姿态四元数 q = [w, x, y, z]，Hamilton 约定，实部在前，单位长度，body->world。
+`geometry_msgs/Quaternion` 的字段定义顺序是 `x, y, z, w`，与数组顺序不同；取值按字段名
+拼 `[q.w, q.x, q.y, q.z]`，按下标拷贝会错位。
 
-## 2. 四元数姿态标准
+## 2. 17 维观测
 
-所有姿态四元数（不论在仿真、网络通信还是机载模型输入中）一律遵循 **Hamilton 约定，实部在前**：
-$$\mathbf{q} = [w, x, y, z]^T, \quad \|\mathbf{q}\| = 1$$
+| 索引 | 字段 | 维度 | 单位 | 定义 |
+| :--- | :--- | :---: | :--- | :--- |
+| 0..3 | q = [w,x,y,z] | 4 | 1 | body->world，单位四元数 |
+| 4..6 | v_body = [vx,vy,vz] | 3 | m/s | 机体系线速度，FLU |
+| 7..9 | ω_body = [ωx,ωy,ωz] | 3 | rad/s | 机体系角速度，FLU |
+| 10..12 | Δp_body = [dx,dy,dz] | 3 | m | 目标点减当前点，机体系 FLU |
+| 13..16 | a_prev = [rx,ry,rz,τ] | 4 | rad/s, rad/s, rad/s, 1 | 上一步动作，角速度 FLU，τ 为归一化推力 |
 
----
+唯一拼装点在机载侧 `policy_runner_node.py` 的一个私有方法内，返回长度 17 的 `tuple[float, ...]`
+并断言长度，其他节点不重复拼装；全部物理量在 FLU 机体系下表达。
+机载侧 `haique_interfaces` 包的 `DroneObservation.msg` 字段为 header、orientation、body_linear_velocity、
+body_angular_velocity、rel_position_error、last_action；不保留 `flat_obs`，不新增
+`float32[17]` 冗余字段。字段声明顺序不决定 17 维顺序，以上表为准。
 
-## 3. ONNX 强化学习策略接口规范
+## 3. 4 维动作
 
-* **模型导出参数**:
-  * 框架: PyTorch $\to$ ONNX
-  * Opset Version: **16**
-* **输入张量 (Input Tensor)**:
-  * 名字: `obs`
-  * 形状: `[batch_size, 17]`
-  * 字段构成（全部在机体系 FLU 下标定归一化）：
-    1. `q_body` (4维): 当前姿态四元数 $[w, x, y, z]$
-    2. `v_body` (3维): 当前机体系线速度 $[v_x, v_y, v_z]$
-    3. `w_body` (3维): 当前机体系角速度 $[\omega_x, \omega_y, \omega_z]$
-    4. `pos_err_body` (3维): 目标路点在当前机体系下的相对位置偏差 $[\Delta x, \Delta y, \Delta z]$
-    5. `last_act` (4维): 上一步执行的控制动作 $[\omega_{x, cmd}, \omega_{y, cmd}, \omega_{z, cmd}, \tau_{cmd}]$
-* **输出张量 (Output Tensor)**:
-  * 名字: `action`
-  * 形状: `[batch_size, 4]`
-  * 字段构成:
-    1. `roll_rate_cmd`: 期望横滚角速度 (rad/s)
-    2. `pitch_rate_cmd`: 期望俯仰角速度 (rad/s)
-    3. `yaw_rate_cmd`: 期望偏航角速度 (rad/s)
-    4. `collective_thrust`: 归一化总推力 $\tau_{cmd} \in [0, 1]$
+| 索引 | 字段 | 单位 | 范围 |
+| :---: | :--- | :--- | :--- |
+| 0 | roll_rate_cmd | rad/s | ±max_tilt_rate（默认 3.0） |
+| 1 | pitch_rate_cmd | rad/s | ±max_tilt_rate |
+| 2 | yaw_rate_cmd | rad/s | ±max_tilt_rate |
+| 3 | collective_thrust | 1 | [min_thrust, max_thrust]（默认 0.15~0.85） |
+
+机载侧 `haique_interfaces` 包的 `PolicyAction.msg` 字段顺序：header、desired_body_rates（FLU，rad/s）、collective_thrust
+（[0,1]）、raw_action、inference_latency_ms（回调内推理耗时，不含通信）、
+end_to_end_latency_ms（观测 header.stamp 到 `publish()` 调用前，不含发布耗时）。
+`raw_action`：正常 ONNX 路径为网络限幅前输出；内置控制器（`BASELINE_NO_MODEL`/
+`BASELINE_FALLBACK`）为控制器限幅前输出；安全兜底路径（非有限观测、非有限动作、
+看门狗超时、流水线异常）等于实际下发的安全动作，不含 NaN。
+`end_to_end_latency_ms < 0` 表示无法测量：时间戳为 0、相减异常，或结果不在
+[0, 1000] ms（含超过 1000 ms 上界）。看门狗安全动作没有对应观测，两个延迟字段均为 -1.0。
+`last_action` 取 `[desired_body_rates.x, .y, .z, collective_thrust]`，收到新动作后更新，
+初值 `[0,0,0,hover_thrust]`。`hover_thrust` 默认 0.58 无实测依据，真机前按
+`tau_hover=m*g/T_max` 重标定（当前硬件约 0.13）。安全动作推力为
+`clamp(hover_thrust, min_thrust, max_thrust)`；0.13 低于默认 `min_thrust=0.15`，
+实际下发 0.15，真机按 0.13 悬停需同步下调 `min_thrust`。
+`SafetyStatus.offboard_enabled` 归机载侧 `px4_rates_bridge`：只有真正向 PX4 发送 setpoint 才为 true，机载侧 `policy_runner_node` 恒置 false。
+
+## 4. PX4 下发
+
+话题 `/fmu/in/vehicle_rates_setpoint`，消息 `px4_msgs/msg/VehicleRatesSetpoint`；
+状态反馈来自 `/fmu/out/vehicle_odometry`，取姿态四元数、机体系线速度与角速度。
+
+| 字段 | 值 | 说明 |
+| :--- | :--- | :--- |
+| roll | ωx,FRD | rad/s |
+| pitch | ωy,FRD | rad/s |
+| yaw | ωz,FRD | rad/s |
+| thrust_body | [0, 0, -τ] | τ∈[0,1] 归一化总推力 |
+
+PX4 的 FRD 系 Z 轴向下，推力向上对应负 Z，`thrust_body` 第三分量为 `-τ`，前两维为 0
+（不请求横向力）。Offboard 还需 `OffboardControlMode`（body_rate=true）；失联保护见 HARDWARE.md。
+
+## 5. ONNX 导出
+
+| 项 | 值 |
+| :--- | :--- |
+| 框架 / opset | PyTorch → ONNX，opset 16 |
+| 输入 | `obs`，`[batch, 17]`，float32 |
+| 输出 | `action`，`[batch, 4]`，float32 |
+
+加载时校验输入最后一维为 17、输出最后一维为 4，不匹配抛 `RuntimeError`。
+
+## 6. 变更记录
+
+| 版本 | 日期 | 变更 |
+| :---: | :--- | :--- |
+| v1 | - | 初版：FLU/FRD、四元数、17 维观测、4 维动作、ONNX opset 16 |
+| v2 | 2026-11-14 | 删除 `flat_obs`；固定 17 维顺序为 quat/vel/ang/pos_err/last_action；PolicyAction 增加 `end_to_end_latency_ms`；`last_action` 随策略输出更新 |
+| v3 | 2026-11-14 | 明确 `raw_action` 在 ONNX/内置控制器/安全兜底下的语义；`end_to_end_latency_ms` 改为到 `publish()` 调用前并增加 1000 ms 上界；安全动作推力按 `[min_thrust, max_thrust]` 夹紧（0.13→0.15） |
