@@ -1,57 +1,94 @@
-# Haique27_RL（海雀27 RL 训练仓库）
+# Haique27_RL
 
-海雀27 是 7 寸四旋翼平台。策略在 Isaac Lab 中训练，50 Hz 输出机体系三轴角速度与
-归一化总推力，经 ONNX 导出后由机载 ROS 2 节点推理，通过 PX4 Offboard 角速度模式
-控制实机。
+7 寸四旋翼强化学习训练与模型导出仓库，基于 Isaac Lab 和 RSL-RL（PPO）。
+策略按 50 Hz 输出三轴期望角速度与归一化总推力，训练完成后导出 `.onnx` 模型。
 
-本仓库只包含仿真训练与模型导出代码。机载 ROS 2 工作区位于
-`/home/wang/桌面/DRONE_Workspace`，两侧的数据接口见
-[docs/INTERFACE_CONTRACT.md](docs/INTERFACE_CONTRACT.md)。
+本仓库只包含仿真训练、评估和导出脚本；ROS2接口见 [docs/INTERFACE_CONTRACT.md](docs/INTERFACE_CONTRACT.md)。目前仅在仿真中训练和评估，尚未在实机上验证。
 
-## 当前仓库状态
+## 环境
 
-训练尚未开始。`envs/`、`models/` 只有 `__init__.py`，`scripts/`、`configs/` 为空，没有可用的
-环境、策略、训练脚本或 checkpoint。已实现 `src/haique27_rl/utils/math_utils.py`（FLU/FRD 转换、
-四元数归一化）与 `assets/thrust_bench/motor_prop_hq70403_f90.json`（测功台数据）。
+Python `3.12`。依赖由本地已配置好的 `IsaacLab` 虚拟环境提供，不要在本仓库直接运行 `uv sync`。将本仓库以无依赖方式挂载进 `IsaacLab/.venv`：
 
-`pyproject.toml` 是 Isaac Lab 开发环境清单（`isaaclab-dev`，`packages = []`），且
-`[tool.uv.sources]` 指向不存在的 `source/isaaclab`；`uv sync` 会失败，本仓库不要直接执行。
-改用 Isaac Lab 的虚拟环境 `/home/wang/IsaacLab/.venv` 并设 `PYTHONPATH=src`，或先补齐
-`source/` 与 `haique27_rl` 打包配置。
+```bash
+export ISAACLAB_DIR=/path/to/IsaacLab
+"${ISAACLAB_DIR}/.venv/bin/python" -m pip install --no-deps -e .
+```
 
-## 环境要求
-| 项 | 版本 / 说明 |
-| :--- | :--- |
-| 操作系统 | Ubuntu 24.04 LTS (x86_64) |
-| Python | 3.12（`.python-version`；`requires-python >=3.12,<3.13`） |
-| 包管理 | uv |
-| 仿真 | Isaac Lab 3.0（Isaac Sim 6.2） |
-| 深度学习 | PyTorch 2.11.0 + CUDA 13.0，Warp 1.17.0，RSL-RL 5.5.1 |
+## 运行
 
-依赖版本以 `pyproject.toml`、`uv.lock` 为准；Isaac Lab 来自宿主机源码 `/home/wang/IsaacLab`。
+### 训练
 
-## 目录结构
+`configs/env/` 下提供了常用预设配置（`baseline.yaml`、`dr.yaml`、`full.yaml`、`rtx5060_smoke.yaml`、`rtx5060_full.yaml`、`rtx4090_full.yaml`）：
+
+```bash
+# 使用指定配置无头训练
+"${ISAACLAB_DIR}/.venv/bin/python" scripts/train.py \
+  --config configs/env/rtx5060_full.yaml \
+  --headless \
+  --log_dir logs/train_5060_full
+
+# 冒烟脚本（训练 + 评估 + 导出）
+ISAACLAB_DIR=/path/to/IsaacLab ./scripts/run_5060_smoke.sh
+
+# 4090 服务器训练脚本（4096 并发 + 评估 + 导出）
+ISAACLAB_DIR=/path/to/IsaacLab ./scripts/run_4090_train.sh
+```
+
+### 评估与导出
+
+```bash
+# 评估 .pt 模型（加 --onnx path/to/policy.onnx 可评估导出模型）
+"${ISAACLAB_DIR}/.venv/bin/python" scripts/eval.py \
+  --checkpoint logs/train_5060_full/model_2499.pt \
+  --mode full --num_envs 64 --headless \
+  --output_dir logs/train_5060_full/eval
+
+# 导出单文件 ONNX 并做 PyTorch/ONNXRuntime 输出对比
+"${ISAACLAB_DIR}/.venv/bin/python" scripts/export_onnx.py \
+  --checkpoint logs/train_5060_full/model_2499.pt \
+  --output logs/train_5060_full/policy.onnx \
+  --verify
+```
+
+### 可视化与测试
+
+```bash
+# 3D 交互演示（可换 --onnx path/to/policy.onnx，或加 --target 0 0 1.5 0 启动即锁定手动目标）
+"${ISAACLAB_DIR}/.venv/bin/python" scripts/play.py \
+  --checkpoint logs/train_5060_full/model_2499.pt --mode full --task_mode moving
+
+# 无头渲染 3D 轨迹视频
+"${ISAACLAB_DIR}/.venv/bin/python" scripts/render_video.py \
+  --checkpoint logs/train_5060_full/model_2499.pt --mode full --task_mode moving \
+  --output logs/train_5060_full/sim_3d.mp4
+
+# 单元测试
+OMNI_KIT_ACCEPT_EULA=YES "${ISAACLAB_DIR}/.venv/bin/python" -m pytest tests/ -v
+```
+
+`play.py` 参数与交互模式说明：
+- `--mode {baseline,dr,full}`（默认 `full`）：环境物理与域随机化模式（`baseline` 标称无随机化、`dr` 物理随机化+延迟、`full` 含观测噪声与风扰）。
+- `--task_mode {static,moving,hybrid}`（默认 `moving`）：自动目标生成模式（定点、平滑移动、混合）。
+- 运行时可在 **AUTO**（按 `--task_mode` 自动生成目标）与 **MANUAL**（手动固定目标）间随时切换：
+  - 窗口内 `Target Control` 面板：拖动 `X / Y / Z / Yaw` 滑块或点击 `Home (0, 0, 1.5)` 自动进入 `MANUAL`，取消 `Manual Override` 或点 `Auto Mode` 切回 `AUTO`。
+  - 终端直接输入：`x y z [yaw_deg]`（如 `1.5 -1.0 2.5 90`）、`home` 或 `auto`。
+
+## 目录与文档
 
 ```text
 Haique27_RL/
-├── assets/thrust_bench/       # MT10PRO 测功台数据（HQ70403 + F90 1300KV）
-├── configs/                   # env/、px4/，空
+├── assets/
+│   ├── thrust_bench/            # 动力台架标定数据
+│   └── urdf/haique27.urdf       # 7 寸四旋翼简化 URDF
+├── configs/
+│   ├── env/                     # 环境与训练预设 YAML
+│   └── px4/                     # 飞控与机载对齐参数
 ├── docs/
-│   ├── SPEC.md                # 范围、路线、架构、分工、环境、域随机化、待办
-│   ├── HARDWARE.md            # 选型、引脚、供电、推力实测、PX4、遥控通道
-│   └── INTERFACE_CONTRACT.md  # 17 维观测、4 维动作、PX4 下发、ONNX
-├── scripts/                   # 训练、评估、导出入口，空
-├── src/haique27_rl/
-│   ├── envs/                  # Isaac Lab 环境，空
-│   ├── models/                # 策略网络，空
-│   └── utils/math_utils.py    # 已实现的坐标与四元数工具
+│   ├── SPEC.md                  # 项目范围、路线与分层控制说明
+│   ├── HARDWARE.md              # 硬件选型与接线记录
+│   └── INTERFACE_CONTRACT.md    # 观测、动作、坐标系与 ONNX 接口契约
+├── scripts/                     # train / eval / export_onnx / play / render_video
+├── src/haique27_rl/             # 动力学、Isaac Lab 环境、PPO 配置与数学工具
+├── tests/                       # 单元测试
+└── tests_e2e/                   # 端到端验收测试
 ```
-
-## 文档索引
-
-- [docs/SPEC.md](docs/SPEC.md)：项目范围、两阶段路线、分层控制、团队分工、环境基线、域随机化、待办。
-- [docs/HARDWARE.md](docs/HARDWARE.md)：硬件选型、飞控引脚、供电分级、测功台实测、PX4 刷机、遥控通道。
-- [docs/INTERFACE_CONTRACT.md](docs/INTERFACE_CONTRACT.md)：坐标系、四元数、17 维观测、4 维动作、PX4 下发、ONNX。
-
-机载工作区 `/home/wang/桌面/DRONE_Workspace` 含 `haique_interfaces` 与
-`haique_policy_runner`，其代码与构建产物不在本仓库。

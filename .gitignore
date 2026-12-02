@@ -3,11 +3,11 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Virtual Environments
-.venv/
-env/
-venv/
-ENV/
+# Virtual Environments (anchored to repo root so configs/env/ is not ignored)
+/.venv/
+/env/
+/venv/
+/ENV/
 
 # Distribution / packaging
 build/
@@ -21,10 +21,24 @@ runs/
 *.tfevents.*
 wandb/
 
-# Model weights & binaries (avoid uploading large checkpoints)
+# Model weights, binaries & rendered videos (avoid uploading large artifacts)
 *.pt
 *.pth
 *.bin
+*.onnx
+*.onnx.data
+*.mp4
+
+# Agent teamwork artifacts & process docs
+.agents/
+skills/
+/PROJECT.md
+/TEST_INFRA.md
+/TEST_READY.md
+/docs/VERIFICATION_REPORT.md
+
+# Caches
+.pytest_cache/
 
 # Isaac Sim / Omniverse local data & cache
 .local/
