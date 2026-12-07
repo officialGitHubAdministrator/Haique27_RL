@@ -1,4 +1,4 @@
-"""Shared opaque-box test utilities and authoritative constants for Haique27_RL E2E tests."""
+"""Shared opaque-box test utilities and authoritative constants for Quadrotor_RL E2E tests."""
 
 from __future__ import annotations
 
@@ -128,13 +128,13 @@ def load_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
-def get_haique27_task_id() -> str:
-    """Import haique27_rl.envs and discover the registered Gymnasium task ID."""
+def get_quadrotor_task_id() -> str:
+    """Import quadrotor_rl.envs and discover the registered Gymnasium task ID."""
     import gymnasium as gym
 
-    importlib.import_module("haique27_rl.envs")
-    matches = [spec_id for spec_id in gym.registry if "haique27" in spec_id.lower()]
-    assert matches, "No Haique27 task ID registered in gymnasium.registry"
+    importlib.import_module("quadrotor_rl.envs")
+    matches = [spec_id for spec_id in gym.registry if "quadrotor" in spec_id.lower()]
+    assert matches, "No Quadrotor task ID registered in gymnasium.registry"
     return sorted(matches)[0]
 
 
@@ -167,17 +167,17 @@ def get_cfg_urdf_path(cfg: Any) -> str | None:
 
 
 def make_env_cfg(mode: str = "baseline", num_envs: int = 4, **overrides: Any) -> Any:
-    """Construct a Haique27EnvCfg using public interfaces, enforcing num_envs <= 64."""
+    """Construct a QuadrotorEnvCfg using public interfaces, enforcing num_envs <= 64."""
     assert 1 <= num_envs <= 64, f"E2E safety rule violated: num_envs={num_envs} > 64"
-    from haique27_rl.envs import Haique27EnvCfg
+    from quadrotor_rl.envs import QuadrotorEnvCfg
 
-    if hasattr(Haique27EnvCfg, "from_mode"):
-        cfg = Haique27EnvCfg.from_mode(mode)
+    if hasattr(QuadrotorEnvCfg, "from_mode"):
+        cfg = QuadrotorEnvCfg.from_mode(mode)
     else:
         try:
-            cfg = Haique27EnvCfg(mode=mode)
+            cfg = QuadrotorEnvCfg(mode=mode)
         except TypeError:
-            cfg = Haique27EnvCfg()
+            cfg = QuadrotorEnvCfg()
             if hasattr(cfg, "mode"):
                 cfg.mode = mode
             yaml_path = REPO_ROOT / "configs" / "env" / f"{mode}.yaml"
@@ -209,24 +209,24 @@ def make_env_cfg(mode: str = "baseline", num_envs: int = 4, **overrides: Any) ->
                 updated = True
             if not updated:
                 raise RuntimeError(
-                    "Haique27EnvCfg exposes neither 'urdf_path' nor 'scene.drone.spawn.asset_path'"
+                    "QuadrotorEnvCfg exposes neither 'urdf_path' nor 'scene.drone.spawn.asset_path'"
                 )
         elif "." in key:
             ok = _set_nested_attr(cfg, key, val)
-            assert ok, f"Unknown Haique27EnvCfg override key: {key}"
+            assert ok, f"Unknown QuadrotorEnvCfg override key: {key}"
         elif hasattr(cfg, key):
             setattr(cfg, key, val)
         else:
-            raise AttributeError(f"Haique27EnvCfg has no public field '{key}'")
+            raise AttributeError(f"QuadrotorEnvCfg has no public field '{key}'")
     return cfg
 
 
 def create_env(env_tracker: Any, mode: str = "baseline", num_envs: int = 4, **overrides: Any) -> Any:
-    """Instantiate Haique27Env via public constructor and register for teardown."""
-    from haique27_rl.envs import Haique27Env
+    """Instantiate QuadrotorEnv via public constructor and register for teardown."""
+    from quadrotor_rl.envs import QuadrotorEnv
 
     cfg = make_env_cfg(mode=mode, num_envs=num_envs, **overrides)
-    env = Haique27Env(cfg=cfg)
+    env = QuadrotorEnv(cfg=cfg)
     return env_tracker(env)
 
 
@@ -244,7 +244,7 @@ def get_drone_articulation(env: Any) -> Any:
         return env.drone
     if hasattr(env, "robot"):
         return env.robot
-    raise AttributeError("Unable to locate quadrotor articulation on Haique27Env public interface")
+    raise AttributeError("Unable to locate quadrotor articulation on QuadrotorEnv public interface")
 
 
 def set_drone_state(
@@ -285,7 +285,7 @@ def set_target_state(
     vel_w: torch.Tensor | None = None,
     env_ids: torch.Tensor | None = None,
 ) -> None:
-    """Set target 4-DoF pose (local to env_origin + yaw) via public Haique27Env API."""
+    """Set target 4-DoF pose (local to env_origin + yaw) via public QuadrotorEnv API."""
     device = env.device
     if env_ids is None:
         env_ids = torch.arange(env.num_envs, dtype=torch.int64, device=device)
@@ -314,22 +314,22 @@ def set_target_state(
 
 
 def set_env_domain_params(env: Any, env_ids: torch.Tensor | None = None, **params: Any) -> None:
-    """Apply explicit domain-randomization parameters via public Haique27Env API."""
+    """Apply explicit domain-randomization parameters via public QuadrotorEnv API."""
     if hasattr(env, "set_domain_params"):
         env.set_domain_params(env_ids=env_ids, **params)
         return
-    raise AttributeError("Haique27Env does not expose public set_domain_params()")
+    raise AttributeError("QuadrotorEnv does not expose public set_domain_params()")
 
 
 def get_motor_thrusts(env: Any) -> torch.Tensor:
-    """Read current 4-motor thrusts (N) via public Haique27Env API."""
+    """Read current 4-motor thrusts (N) via public QuadrotorEnv API."""
     if hasattr(env, "get_motor_thrusts"):
         return env.get_motor_thrusts()
     if hasattr(env, "motor_thrusts"):
         return env.motor_thrusts
     if hasattr(env, "propulsion") and hasattr(env.propulsion, "motor_thrusts"):
         return env.propulsion.motor_thrusts
-    raise AttributeError("Haique27Env does not expose public motor_thrusts / get_motor_thrusts()")
+    raise AttributeError("QuadrotorEnv does not expose public motor_thrusts / get_motor_thrusts()")
 
 
 def ctbr_to_raw(env: Any, ctbr: torch.Tensor) -> torch.Tensor:
@@ -344,7 +344,7 @@ def ctbr_to_raw(env: Any, ctbr: torch.Tensor) -> torch.Tensor:
 
 
 def step_ctbr(env: Any, ctbr: torch.Tensor) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
-    """Step Haique27Env with physical CTBR [wx, wy, wz, thrust_0_1] commands."""
+    """Step QuadrotorEnv with physical CTBR [wx, wy, wz, thrust_0_1] commands."""
     if hasattr(env, "step_ctbr"):
         return env.step_ctbr(ctbr)
     return env.step(ctbr_to_raw(env, ctbr))
@@ -358,7 +358,7 @@ def refresh_env_observations(env: Any) -> dict[str, torch.Tensor]:
         return env.get_observations()
     # Fallback: take a zero-dt or single step? Prefer public get_observations if exposed;
     # DirectRLEnv also refreshes on reset/step.
-    raise AttributeError("Haique27Env must expose public get_observations() or compute_observations()")
+    raise AttributeError("QuadrotorEnv must expose public get_observations() or compute_observations()")
 
 
 def rotate_se2_z(
@@ -532,7 +532,7 @@ def verify_onnx_parity_against_checkpoint(
     from rsl_rl.runners import OnPolicyRunner
     from tensordict import TensorDict
 
-    from haique27_rl.dynamics import action_to_ctbr
+    from quadrotor_rl.dynamics import action_to_ctbr
 
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     if "actor_state_dict" in ckpt or "critic_state_dict" in ckpt:
@@ -579,7 +579,7 @@ def verify_onnx_parity_against_checkpoint(
 
     runner_cfg: dict[str, Any] | None = None
     try:
-        ppo_mod = importlib.import_module("haique27_rl.envs.agents.rsl_rl_ppo_cfg")
+        ppo_mod = importlib.import_module("quadrotor_rl.envs.agents.rsl_rl_ppo_cfg")
         for attr_name in dir(ppo_mod):
             if attr_name.endswith("RunnerCfg"):
                 cfg_obj = getattr(ppo_mod, attr_name)()

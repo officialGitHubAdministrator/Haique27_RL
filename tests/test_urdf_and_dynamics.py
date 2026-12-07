@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import torch
 
-from haique27_rl.dynamics import (
+from quadrotor_rl.dynamics import (
     C_TAU_NOMINAL,
     F_MOTOR_HOVER_NOMINAL,
     F_MOTOR_MAX_NOMINAL,
@@ -43,7 +43,7 @@ from haique27_rl.dynamics import (
     esc_throttle_to_thrust,
     thrust_to_esc_throttle,
 )
-from haique27_rl.utils import (
+from quadrotor_rl.utils import (
     euler_xyz_from_quat_xyzw,
     flu_to_frd_rates,
     frd_to_flu_rates,
@@ -62,7 +62,7 @@ from haique27_rl.utils import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-URDF_PATH = REPO_ROOT / "assets" / "urdf" / "haique27.urdf"
+URDF_PATH = REPO_ROOT / "assets" / "urdf" / "quadrotor.urdf"
 URDF_INERTIA_DIAG = (0.004102, 0.005349, 0.007406)
 
 
@@ -599,7 +599,7 @@ def test_urdf_xml_topology_mass_com_inertia_and_geometry() -> None:
 
     root = ET.fromstring(urdf_text)
     assert root.tag == "robot"
-    assert root.attrib["name"] == "haique27"
+    assert root.attrib["name"] == "quadrotor"
 
     links = {elem.attrib["name"]: elem for elem in root.findall("link")}
     assert "base" in links and "base_link" in links
@@ -669,7 +669,7 @@ def _isaac_sim_runtime():
     return True
 
 
-def _build_haique27_test_scene_cfg(num_envs: int = 2, drone_z: float = 1.2):
+def _build_quadrotor_test_scene_cfg(num_envs: int = 2, drone_z: float = 1.2):
     import isaaclab.sim as sim_utils
     from isaaclab.assets import ArticulationCfg, AssetBaseCfg
     from isaaclab.scene import InteractiveSceneCfg
@@ -677,7 +677,7 @@ def _build_haique27_test_scene_cfg(num_envs: int = 2, drone_z: float = 1.2):
     from isaaclab_physx.sim.schemas import PhysxArticulationCfg, PhysxRigidBodyCfg
 
     @configclass
-    class Haique27TestSceneCfg(InteractiveSceneCfg):
+    class QuadrotorTestSceneCfg(InteractiveSceneCfg):
         ground = AssetBaseCfg(
             prim_path="/World/ground",
             collision_group=-1,
@@ -733,7 +733,7 @@ def _build_haique27_test_scene_cfg(num_envs: int = 2, drone_z: float = 1.2):
             actuators={},
         )
 
-    return Haique27TestSceneCfg(num_envs=num_envs, env_spacing=3.0)
+    return QuadrotorTestSceneCfg(num_envs=num_envs, env_spacing=3.0)
 
 
 @pytest.mark.integration
@@ -741,7 +741,7 @@ def test_isaaclab_urdf_cloud_free_spawn_inertia_and_dr(_isaac_sim_runtime) -> No
     from isaaclab.scene import InteractiveScene
     from isaaclab.sim import build_simulation_context
 
-    scene_cfg = _build_haique27_test_scene_cfg(num_envs=2, drone_z=1.2)
+    scene_cfg = _build_quadrotor_test_scene_cfg(num_envs=2, drone_z=1.2)
     serialized = repr(dataclasses.asdict(scene_cfg))
     for remote in ("omniverse://", "s3://", "http://", "https://"):
         assert remote not in serialized
@@ -847,7 +847,7 @@ def test_isaaclab_local_ground_collider_contact(_isaac_sim_runtime) -> None:
     from isaaclab.scene import InteractiveScene
     from isaaclab.sim import build_simulation_context
 
-    scene_cfg = _build_haique27_test_scene_cfg(num_envs=2, drone_z=0.25)
+    scene_cfg = _build_quadrotor_test_scene_cfg(num_envs=2, drone_z=0.25)
     with build_simulation_context(create_new_stage=True, gravity_enabled=True, dt=0.005) as sim:
         scene = InteractiveScene(scene_cfg)
         sim.reset()

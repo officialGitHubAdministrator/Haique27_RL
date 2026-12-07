@@ -18,7 +18,7 @@ from tests_e2e.helpers import (
     discover_cli_flag,
     find_files,
     find_latest_checkpoint,
-    get_haique27_task_id,
+    get_quadrotor_task_id,
     is_valid_png,
     load_yaml,
     run_cli,
@@ -46,12 +46,12 @@ def test_t1_train_01_cli_help_flags() -> None:
 @pytest.mark.e2e_tier1
 @pytest.mark.isaaclab
 def test_t1_train_02_gymnasium_entry_point_registration(env_tracker) -> None:
-    """T1-TRAIN-02: haique27_rl registers Haique27 task in gymnasium.registry and instantiates cleanly."""
+    """T1-TRAIN-02: quadrotor_rl registers Quadrotor task in gymnasium.registry and instantiates cleanly."""
     import gymnasium as gym
-    from haique27_rl.envs import Haique27EnvCfg
+    from quadrotor_rl.envs import QuadrotorEnvCfg
 
-    task_id = get_haique27_task_id()
-    cfg = Haique27EnvCfg()
+    task_id = get_quadrotor_task_id()
+    cfg = QuadrotorEnvCfg()
     cfg.scene.num_envs = 4
     env = gym.make(task_id, cfg=cfg)
     env_tracker(env)
@@ -366,7 +366,7 @@ def test_t1_port_02_all_yaml_configs_parse_cleanly() -> None:
         REPO_ROOT / "configs" / "env" / "full.yaml",
         REPO_ROOT / "configs" / "env" / "rtx5060_smoke.yaml",
         REPO_ROOT / "configs" / "env" / "rtx4090_full.yaml",
-        REPO_ROOT / "configs" / "px4" / "haique27_px4_params.yaml",
+        REPO_ROOT / "configs" / "px4" / "quadrotor_px4_params.yaml",
     ]
     for path in expected:
         assert path.is_file(), f"Missing config file: {path}"

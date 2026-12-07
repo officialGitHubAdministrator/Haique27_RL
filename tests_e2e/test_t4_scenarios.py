@@ -80,7 +80,7 @@ def test_t4_01_full_train_eval_export_isolated_onnx_pipeline(tmp_path: Path) -> 
     assert any(is_valid_png(p) for p in find_files(eval_dir, "*.png"))
 
     # 3. Export single self-contained ONNX opset 16
-    onnx_path = export_dir / "haique27_policy.onnx"
+    onnx_path = export_dir / "quadrotor_policy.onnx"
     r_ex = run_cli(
         "scripts/export_onnx.py",
         ["--checkpoint", str(ckpt), "--output", str(onnx_path)],
@@ -90,7 +90,7 @@ def test_t4_01_full_train_eval_export_isolated_onnx_pipeline(tmp_path: Path) -> 
     assert not list(export_dir.glob("*.onnx.data"))
 
     # 4. Copy ONLY .onnx into isolated dir and validate opset 16 + 100-sample inference
-    iso_onnx = iso_dir / "haique27_policy.onnx"
+    iso_onnx = iso_dir / "quadrotor_policy.onnx"
     shutil.copy2(onnx_path, iso_onnx)
     model = onnx.load(str(iso_onnx))
     onnx.checker.check_model(model)
@@ -287,10 +287,10 @@ def test_t4_07_rtx4090_server_migration_portability_audit() -> None:
     assert FORBIDDEN_HOME_PATH not in sh_txt
     assert subprocess.run(["bash", "-n", str(sh_4090)], capture_output=True).returncode == 0
 
-    urdf = REPO_ROOT / "assets" / "urdf" / "haique27.urdf"
+    urdf = REPO_ROOT / "assets" / "urdf" / "quadrotor.urdf"
     assert urdf.is_file() and "omniverse://" not in urdf.read_text(encoding="utf-8")
 
-    px4 = load_yaml(REPO_ROOT / "configs" / "px4" / "haique27_px4_params.yaml")
+    px4 = load_yaml(REPO_ROOT / "configs" / "px4" / "quadrotor_px4_params.yaml")
     assert len(px4) > 0 and FORBIDDEN_HOME_PATH not in json.dumps(px4)
 
     contract = (REPO_ROOT / "docs" / "INTERFACE_CONTRACT.md").read_text(encoding="utf-8")

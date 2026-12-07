@@ -1,4 +1,4 @@
-"""Unit and Isaac Lab integration tests for Haique27Env M2 invariants.
+"""Unit and Isaac Lab integration tests for QuadrotorEnv M2 invariants.
 
 Covers:
 1. Kitless config validation (missing/malformed URDF, negative ramp, inverted DR ranges),
@@ -27,10 +27,10 @@ import gymnasium as gym
 import pytest
 import torch
 
-from haique27_rl.dynamics import F_MOTOR_MAX_NOMINAL, GRAVITY_STD, MASS_NOMINAL_KG, TAU_HOVER_NOMINAL
-from haique27_rl.envs import Haique27Env, Haique27EnvCfg, Haique27PPORunnerCfg, TASK_ID
-from haique27_rl.envs.haique27_env_cfg import CRITIC_OBS_DIM, OBS_FRAME_DIM, POLICY_OBS_DIM, REPO_ROOT
-from haique27_rl.utils.math_utils import quat_from_euler_xyz_xyzw
+from quadrotor_rl.dynamics import F_MOTOR_MAX_NOMINAL, GRAVITY_STD, MASS_NOMINAL_KG, TAU_HOVER_NOMINAL
+from quadrotor_rl.envs import QuadrotorEnv, QuadrotorEnvCfg, QuadrotorPPORunnerCfg, TASK_ID
+from quadrotor_rl.envs.quadrotor_env_cfg import CRITIC_OBS_DIM, OBS_FRAME_DIM, POLICY_OBS_DIM, REPO_ROOT
+from quadrotor_rl.utils.math_utils import quat_from_euler_xyz_xyzw
 
 FORBIDDEN_HOME = "/".join(["", "home", "wang"])
 
@@ -43,11 +43,11 @@ FORBIDDEN_HOME = "/".join(["", "home", "wang"])
 def test_gym_registration_and_ppo_cfg_contract() -> None:
     assert TASK_ID in gym.registry
     spec = gym.registry[TASK_ID]
-    assert "haique27" in spec.id.lower()
-    assert spec.kwargs["env_cfg_entry_point"].endswith(":Haique27EnvCfg")
-    assert spec.kwargs["rsl_rl_cfg_entry_point"].endswith(":Haique27PPORunnerCfg")
+    assert "quadrotor" in spec.id.lower()
+    assert spec.kwargs["env_cfg_entry_point"].endswith(":QuadrotorEnvCfg")
+    assert spec.kwargs["rsl_rl_cfg_entry_point"].endswith(":QuadrotorPPORunnerCfg")
 
-    ppo_cfg = Haique27PPORunnerCfg()
+    ppo_cfg = QuadrotorPPORunnerCfg()
     ppo_cfg.validate()
     assert ppo_cfg.obs_groups == {"actor": ["policy"], "critic": ["critic"]}
     assert ppo_cfg.actor.obs_normalization is True
@@ -58,7 +58,7 @@ def test_gym_registration_and_ppo_cfg_contract() -> None:
 
 def test_env_cfg_modes_and_validation_errors(tmp_path: Path) -> None:
     for mode in ("baseline", "dr", "full"):
-        cfg = Haique27EnvCfg.from_mode(mode)
+        cfg = QuadrotorEnvCfg.from_mode(mode)
         cfg.validate()
         assert cfg.mode == mode
         assert cfg.observation_space == POLICY_OBS_DIM == 72
@@ -66,7 +66,7 @@ def test_env_cfg_modes_and_validation_errors(tmp_path: Path) -> None:
         assert cfg.action_space == 4
 
     # Missing URDF raises FileNotFoundError
-    cfg_missing = Haique27EnvCfg.from_mode("baseline")
+    cfg_missing = QuadrotorEnvCfg.from_mode("baseline")
     cfg_missing.urdf_path = str(tmp_path / "nonexistent.urdf")
     with pytest.raises(FileNotFoundError):
         cfg_missing.validate()
@@ -74,19 +74,19 @@ def test_env_cfg_modes_and_validation_errors(tmp_path: Path) -> None:
     # Malformed XML raises ET.ParseError
     bad_urdf = tmp_path / "bad.urdf"
     bad_urdf.write_text("<robot><link></robot>", encoding="utf-8")
-    cfg_bad = Haique27EnvCfg.from_mode("baseline")
+    cfg_bad = QuadrotorEnvCfg.from_mode("baseline")
     cfg_bad.urdf_path = str(bad_urdf)
     with pytest.raises(ET.ParseError):
         cfg_bad.validate()
 
     # Negative dr_ramp_steps raises ValueError
-    cfg_neg = Haique27EnvCfg.from_mode("full")
+    cfg_neg = QuadrotorEnvCfg.from_mode("full")
     cfg_neg.dr_ramp_steps = -5
     with pytest.raises(ValueError):
         cfg_neg.validate()
 
     # Inverted DR bounds raise ValueError
-    cfg_inv = Haique27EnvCfg.from_mode("full")
+    cfg_inv = QuadrotorEnvCfg.from_mode("full")
     cfg_inv.mass_range = (1.50, 1.00)
     with pytest.raises(ValueError):
         cfg_inv.validate()
@@ -120,17 +120,17 @@ def _isaac_sim_runtime():
 
 @pytest.fixture
 def make_env(_isaac_sim_runtime):
-    """Factory creating Haique27Env instances with clean stage & VRAM teardown."""
-    created: list[Haique27Env] = []
+    """Factory creating QuadrotorEnv instances with clean stage & VRAM teardown."""
+    created: list[QuadrotorEnv] = []
 
-    def _create(mode: str = "baseline", num_envs: int = 4, **overrides) -> Haique27Env:
+    def _create(mode: str = "baseline", num_envs: int = 4, **overrides) -> QuadrotorEnv:
         assert num_envs <= 64
-        cfg = Haique27EnvCfg.from_mode(mode)
+        cfg = QuadrotorEnvCfg.from_mode(mode)
         cfg.scene.num_envs = num_envs
         cfg.num_envs = num_envs
         for k, v in overrides.items():
             setattr(cfg, k, v)
-        env = Haique27Env(cfg=cfg)
+        env = QuadrotorEnv(cfg=cfg)
         created.append(env)
         return env
 
@@ -150,7 +150,7 @@ def make_env(_isaac_sim_runtime):
 
 
 def _set_state(
-    env: Haique27Env,
+    env: QuadrotorEnv,
     pos_local: torch.Tensor,
     quat_xyzw: torch.Tensor,
     lin_vel_w: torch.Tensor | None = None,
@@ -359,7 +359,7 @@ def test_rsl_rl_vecenv_wrapper_and_runner_smoke(make_env) -> None:
 
     env = make_env(mode="full", num_envs=8, dr_ramp_steps=100)
     wrapped = RslRlVecEnvWrapper(env, clip_actions=1.0)
-    runner_cfg = Haique27PPORunnerCfg().to_dict()
+    runner_cfg = QuadrotorPPORunnerCfg().to_dict()
     runner_cfg["num_steps_per_env"] = 4
     runner_cfg["max_iterations"] = 1
     runner = OnPolicyRunner(wrapped, runner_cfg, log_dir=None, device=str(env.device))

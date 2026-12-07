@@ -1,4 +1,4 @@
-"""Pytest configuration, 3-phase ordering, and lazy Kit singleton for Haique27_RL E2E tests."""
+"""Pytest configuration, 3-phase ordering, and lazy Kit singleton for Quadrotor_RL E2E tests."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 @pytest.fixture
 def env_tracker(sim_app: Any):
-    """Create and track Haique27Env instances, ensuring clean stage and GPU teardown."""
+    """Create and track QuadrotorEnv instances, ensuring clean stage and GPU teardown."""
     created: list[Any] = []
 
     def _register(env: Any) -> Any:

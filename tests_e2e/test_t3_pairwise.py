@@ -377,7 +377,7 @@ def test_t3_13_train_x_onnx_full_mode_with_empirical_norm_parity(tmp_path: Path)
 @pytest.mark.isaaclab
 @pytest.mark.subprocess_sim
 def test_t3_14_eval_x_onnx_closed_loop_rollout_parity(tmp_path: Path) -> None:
-    """T3-14 (F_EVAL x F_ONNX): 50-step closed-loop rollout in Haique27Env comparing ONNX vs PyTorch (<1e-5)."""
+    """T3-14 (F_EVAL x F_ONNX): 50-step closed-loop rollout in QuadrotorEnv comparing ONNX vs PyTorch (<1e-5)."""
     train_log = tmp_path / "train_rollout"
     log_flag = discover_cli_flag("scripts/train.py", ("--log_dir", "--logdir", "--output_dir"))
     r_tr = run_cli(
@@ -404,17 +404,17 @@ try:
     from tensordict import TensorDict
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
     from rsl_rl.runners import OnPolicyRunner
-    from haique27_rl.dynamics import action_to_ctbr, ctbr_to_raw_action
-    from haique27_rl.envs import Haique27Env, Haique27EnvCfg
-    from haique27_rl.envs.agents.rsl_rl_ppo_cfg import Haique27PPORunnerCfg
-    cfg = Haique27EnvCfg()
+    from quadrotor_rl.dynamics import action_to_ctbr, ctbr_to_raw_action
+    from quadrotor_rl.envs import QuadrotorEnv, QuadrotorEnvCfg
+    from quadrotor_rl.envs.agents.rsl_rl_ppo_cfg import QuadrotorPPORunnerCfg
+    cfg = QuadrotorEnvCfg()
     cfg.scene.num_envs = 8
-    env = Haique27Env(cfg=cfg)
+    env = QuadrotorEnv(cfg=cfg)
     wrapped = RslRlVecEnvWrapper(env)
-    runner_cfg = Haique27PPORunnerCfg().to_dict() if hasattr(Haique27PPORunnerCfg(), "to_dict") else vars(Haique27PPORunnerCfg())
+    runner_cfg = QuadrotorPPORunnerCfg().to_dict() if hasattr(QuadrotorPPORunnerCfg(), "to_dict") else vars(QuadrotorPPORunnerCfg())
     try:
         from isaaclab.utils import configclass_to_dict
-        runner_cfg = configclass_to_dict(Haique27PPORunnerCfg())
+        runner_cfg = configclass_to_dict(QuadrotorPPORunnerCfg())
     except Exception:
         pass
     runner = OnPolicyRunner(wrapped, runner_cfg, log_dir=None, device=str(env.device))

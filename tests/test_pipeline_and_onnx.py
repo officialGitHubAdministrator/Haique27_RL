@@ -1,4 +1,4 @@
-"""Kitless CPU unit tests for Haique27_RL M3 pipeline scripts and ONNX opset 16 export."""
+"""Kitless CPU unit tests for Quadrotor_RL M3 pipeline scripts and ONNX opset 16 export."""
 
 from __future__ import annotations
 
@@ -132,7 +132,7 @@ def _is_valid_png(path: Path) -> bool:
 
 def test_export_onnx_single_file_opset16_and_parity(tmp_path: Path) -> None:
     ckpt = _build_synthetic_rsl_rl_ckpt(tmp_path / "model_10.pt")
-    onnx_out = tmp_path / "exported" / "haique27_policy.onnx"
+    onnx_out = tmp_path / "exported" / "quadrotor_policy.onnx"
 
     res = _run_script(
         "export_onnx.py",
@@ -145,7 +145,7 @@ def test_export_onnx_single_file_opset16_and_parity(tmp_path: Path) -> None:
     # Copy to isolated directory to verify self-contained weights
     iso_dir = tmp_path / "isolated"
     iso_dir.mkdir()
-    iso_onnx = iso_dir / "haique27_policy.onnx"
+    iso_onnx = iso_dir / "quadrotor_policy.onnx"
     shutil.copy2(onnx_out, iso_onnx)
 
     model = onnx.load(str(iso_onnx))
@@ -156,11 +156,11 @@ def test_export_onnx_single_file_opset16_and_parity(tmp_path: Path) -> None:
     assert model.graph.output[0].name == "action"
 
     # Verify CTBR physical bounds and parity on 100 normal + extreme inputs
-    from export_onnx import Haique27OnnxPolicy, load_rsl_rl_actor_from_checkpoint
+    from export_onnx import QuadrotorOnnxPolicy, load_rsl_rl_actor_from_checkpoint
 
     actor, obs_dim, act_dim = load_rsl_rl_actor_from_checkpoint(ckpt)
     assert obs_dim == OBS_DIM and act_dim == ACTION_DIM
-    pt_model = Haique27OnnxPolicy(actor, max_rate=3.0, thrust_mapping="cubic").eval()
+    pt_model = QuadrotorOnnxPolicy(actor, max_rate=3.0, thrust_mapping="cubic").eval()
 
     sess = ort.InferenceSession(str(iso_onnx), providers=["CPUExecutionProvider"])
     rng = np.random.default_rng(123)

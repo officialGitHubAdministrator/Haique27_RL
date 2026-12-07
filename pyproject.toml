@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "haique27-rl"
+name = "quadrotor-rl"
 version = "0.1.0"
-description = "Sim2Real RL training, evaluation, and ONNX export for the Haique27 7-inch quadrotor in Isaac Lab 3.0."
+description = "Sim2Real RL training, evaluation, and ONNX export for the Quadrotor 7-inch quadrotor in Isaac Lab 3.0."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -23,7 +23,7 @@ dev = [
 
 # Allows Isaac Lab 3.0 CLI (isaaclab.cli.load_external_tasks) to auto-discover registered Gym tasks.
 [project.entry-points."isaaclab.tasks"]
-haique27 = "haique27_rl.envs"
+quadrotor = "quadrotor_rl.envs"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -46,7 +46,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E402"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["haique27_rl"]
+known-first-party = ["quadrotor_rl"]
 section-order = [
     "future",
     "standard-library",

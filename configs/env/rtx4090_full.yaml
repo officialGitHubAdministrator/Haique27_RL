@@ -1,6 +1,6 @@
 mode: full
 task_mode: hybrid
-urdf_path: assets/urdf/haique27.urdf
+urdf_path: assets/urdf/quadrotor.urdf
 
 num_envs: 4096
 scene:
@@ -36,7 +36,7 @@ thrust_gain_range: [0.82, 1.15]
 com_offset_xy_range: [-0.015, 0.015]
 rate_gain_scale_range: [0.75, 1.25]
 motor_tau_range: [0.020, 0.045]
-action_delay_steps_range: [4, 9]
+action_delay_steps_range: [1, 5]
 drag_scale_range: [0.70, 1.30]
 wind_sigma_range: [0.3, 1.5]
 

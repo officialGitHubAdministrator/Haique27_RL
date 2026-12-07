@@ -1,4 +1,4 @@
-# Haique27_RL
+# Quadrotor_RL
 
 7 寸四旋翼强化学习训练与模型导出仓库，基于 Isaac Lab 和 RSL-RL（PPO）。
 策略按 50 Hz 输出三轴期望角速度与归一化总推力，训练完成后导出 `.onnx` 模型。
@@ -76,10 +76,10 @@ OMNI_KIT_ACCEPT_EULA=YES "${ISAACLAB_DIR}/.venv/bin/python" -m pytest tests/ -v
 ## 目录与文档
 
 ```text
-Haique27_RL/
+Quadrotor_RL/
 ├── assets/
 │   ├── thrust_bench/            # 动力台架标定数据
-│   └── urdf/haique27.urdf       # 7 寸四旋翼简化 URDF
+│   └── urdf/quadrotor.urdf       # 7 寸四旋翼简化 URDF
 ├── configs/
 │   ├── env/                     # 环境与训练预设 YAML
 │   └── px4/                     # 飞控与机载对齐参数
@@ -88,7 +88,7 @@ Haique27_RL/
 │   ├── HARDWARE.md              # 硬件选型与接线记录
 │   └── INTERFACE_CONTRACT.md    # 观测、动作、坐标系与 ONNX 接口契约
 ├── scripts/                     # train / eval / export_onnx / play / render_video
-├── src/haique27_rl/             # 动力学、Isaac Lab 环境、PPO 配置与数学工具
+├── src/quadrotor_rl/             # 动力学、Isaac Lab 环境、PPO 配置与数学工具
 ├── tests/                       # 单元测试
 └── tests_e2e/                   # 端到端验收测试
 ```

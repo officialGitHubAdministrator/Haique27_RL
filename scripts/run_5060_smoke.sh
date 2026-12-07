@@ -61,7 +61,7 @@ echo "[run_5060_smoke] Evaluating checkpoint: ${LATEST_CKPT}"
     --seed "${SEED}" \
     --output_dir "${RUN_DIR}/eval"
 
-ONNX_OUT="${RUN_DIR}/haique27_policy.onnx"
+ONNX_OUT="${RUN_DIR}/quadrotor_policy.onnx"
 echo "[run_5060_smoke] Exporting ONNX opset 16: ${ONNX_OUT}"
 "${PYTHON_BIN}" "${REPO_ROOT}/scripts/export_onnx.py" \
     --checkpoint "${LATEST_CKPT}" \

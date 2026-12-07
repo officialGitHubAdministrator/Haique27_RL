@@ -27,7 +27,7 @@ from tests_e2e.helpers import (
     step_ctbr,
 )
 
-URDF_PATH = REPO_ROOT / "assets" / "urdf" / "haique27.urdf"
+URDF_PATH = REPO_ROOT / "assets" / "urdf" / "quadrotor.urdf"
 
 
 # =============================================================================
@@ -98,7 +98,7 @@ def test_t2_urdf_04_urdf_swap_via_single_config_path(env_tracker, tmp_path: Path
     assert mass_el is not None
     orig_m = float(mass_el.attrib["value"])
     mass_el.attrib["value"] = f"{orig_m + 0.015:.6f}"
-    mod_urdf = tmp_path / "haique27_mod.urdf"
+    mod_urdf = tmp_path / "quadrotor_mod.urdf"
     tree.write(mod_urdf, encoding="utf-8", xml_declaration=True)
 
     env = create_env(env_tracker, mode="baseline", num_envs=2, urdf_path=str(mod_urdf))
@@ -144,7 +144,7 @@ def test_t2_urdf_05_motor_radii_and_collision_envelope() -> None:
 @pytest.mark.kitless
 def test_t2_dyn_01_lower_motor_saturation_no_negative_thrust() -> None:
     """T2-DYN-01: Zero collective thrust + extreme torque clamps every motor >= 0.0 N."""
-    from haique27_rl.dynamics import PropulsionCfg, PropulsionModel, QuadrotorMixer, QuadrotorMixerCfg
+    from quadrotor_rl.dynamics import PropulsionCfg, PropulsionModel, QuadrotorMixer, QuadrotorMixerCfg
 
     mixer = QuadrotorMixer(QuadrotorMixerCfg(), device="cpu")
     prop = PropulsionModel(PropulsionCfg(), num_envs=2, device="cpu")
@@ -163,7 +163,7 @@ def test_t2_dyn_01_lower_motor_saturation_no_negative_thrust() -> None:
 @pytest.mark.kitless
 def test_t2_dyn_02_upper_motor_saturation_with_max_thrust_gain() -> None:
     """T2-DYN-02: Max thrust + extreme torque with thrust_gain=1.15 clamps every motor <= 23.16*1.15 N."""
-    from haique27_rl.dynamics import PropulsionCfg, PropulsionModel, QuadrotorMixer, QuadrotorMixerCfg
+    from quadrotor_rl.dynamics import PropulsionCfg, PropulsionModel, QuadrotorMixer, QuadrotorMixerCfg
 
     mixer = QuadrotorMixer(QuadrotorMixerCfg(), device="cpu")
     prop = PropulsionModel(PropulsionCfg(), num_envs=2, device="cpu")
@@ -184,7 +184,7 @@ def test_t2_dyn_02_upper_motor_saturation_with_max_thrust_gain() -> None:
 @pytest.mark.kitless
 def test_t2_dyn_03_rate_controller_anti_windup_extreme_omega() -> None:
     """T2-DYN-03: Extreme omega_cmd=+-50 rad/s over 1000 steps keeps integral & output bounded and finite."""
-    from haique27_rl.dynamics import (
+    from quadrotor_rl.dynamics import (
         PropulsionCfg,
         PropulsionModel,
         QuadrotorMixer,
@@ -227,7 +227,7 @@ def test_t2_dyn_03_rate_controller_anti_windup_extreme_omega() -> None:
 @pytest.mark.kitless
 def test_t2_dyn_04_motor_tau_zero_vs_slow_boundary() -> None:
     """T2-DYN-04: motor_tau=0.0 reaches target in 1 step; motor_tau=0.1 s rises smoothly (~4.88% step 1)."""
-    from haique27_rl.dynamics import PropulsionCfg, PropulsionModel
+    from quadrotor_rl.dynamics import PropulsionCfg, PropulsionModel
 
     prop = PropulsionModel(PropulsionCfg(), num_envs=2, device="cpu")
     prop.reset(init_thrust=0.0)
@@ -271,7 +271,7 @@ def test_t2_dyn_05_out_of_range_raw_actions_clamped_safely(env_tracker) -> None:
 @pytest.mark.kitless
 def test_t2_aero_01_ground_effect_singularity_clamp_below_rprop() -> None:
     """T2-AERO-01: Ground effect at z=0.0 and z=-0.5 m stays finite, positive, and bounded (no div-by-zero)."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     aero = AerodynamicsModel(AerodynamicsCfg(enable_ground_effect=True), num_envs=3, device="cpu")
     ge = aero.compute_ground_effect_factor(torch.tensor([-0.5, 0.0, 0.01], dtype=torch.float32))
@@ -283,7 +283,7 @@ def test_t2_aero_01_ground_effect_singularity_clamp_below_rprop() -> None:
 @pytest.mark.kitless
 def test_t2_aero_02_ground_effect_high_altitude_limit() -> None:
     """T2-AERO-02: At z=100 m, ground effect converges to 1.000 +- 1e-4."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     aero = AerodynamicsModel(AerodynamicsCfg(enable_ground_effect=True), num_envs=1, device="cpu")
     ge = aero.compute_ground_effect_factor(torch.tensor([100.0], dtype=torch.float32))
@@ -294,7 +294,7 @@ def test_t2_aero_02_ground_effect_high_altitude_limit() -> None:
 @pytest.mark.kitless
 def test_t2_aero_03_drag_zero_and_high_velocity_30ms() -> None:
     """T2-AERO-03: Zero velocity yields exact 0 drag; 30 m/s yields finite opposing drag."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     aero = AerodynamicsModel(AerodynamicsCfg(), num_envs=2, device="cpu")
     vel = torch.tensor([[0.0, 0.0, 0.0], [30.0, -30.0, 20.0]], dtype=torch.float32)
@@ -308,7 +308,7 @@ def test_t2_aero_03_drag_zero_and_high_velocity_30ms() -> None:
 @pytest.mark.kitless
 def test_t2_aero_04_ou_wind_stationary_long_horizon() -> None:
     """T2-AERO-04: 10,000-step OU wind remains stationary without random-walk divergence."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     torch.manual_seed(99)
     aero = AerodynamicsModel(
@@ -354,7 +354,7 @@ def test_t2_aero_05_ground_effect_in_sim_near_vs_high(env_tracker) -> None:
 @pytest.mark.kitless
 def test_t2_s2r_01_zero_quaternion_normalize_safe() -> None:
     """T2-S2R-01: Zero quaternion [0,0,0,0] passed to normalize_quaternion produces finite output (no NaN)."""
-    from haique27_rl.utils.math_utils import normalize_quaternion
+    from quadrotor_rl.utils.math_utils import normalize_quaternion
 
     z = torch.zeros(4, dtype=torch.float32)
     out = normalize_quaternion(z)
@@ -365,7 +365,7 @@ def test_t2_s2r_01_zero_quaternion_normalize_safe() -> None:
 @pytest.mark.kitless
 def test_t2_s2r_02_non_unit_and_antipodal_quaternion_conversion() -> None:
     """T2-S2R-02: Non-unit quat normalizes to 1.0 and antipodal signs survive xyzw<->wxyz."""
-    from haique27_rl.utils.math_utils import normalize_quaternion, quat_xyzw_to_wxyz
+    from quadrotor_rl.utils.math_utils import normalize_quaternion, quat_xyzw_to_wxyz
 
     q = torch.tensor([0.0, 0.0, 0.0, 2.5], dtype=torch.float32)
     qn = normalize_quaternion(q)
@@ -439,7 +439,7 @@ def test_t2_s2r_04_tilt_0_45_60_deg_cos_scaling(env_tracker) -> None:
 @pytest.mark.kitless
 def test_t2_s2r_05_math_utils_multidim_batch_and_device() -> None:
     """T2-S2R-05: math_utils preserves (N, M, 3)/(N, M, 4) shapes, dtype, and device (CPU & CUDA if available)."""
-    from haique27_rl.utils.math_utils import (
+    from quadrotor_rl.utils.math_utils import (
         flu_to_frd_rates,
         projected_gravity_from_quat_xyzw,
         quat_apply_inverse_xyzw,

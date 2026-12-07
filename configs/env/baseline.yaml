@@ -1,6 +1,6 @@
 mode: baseline
 task_mode: hybrid
-urdf_path: assets/urdf/haique27.urdf
+urdf_path: assets/urdf/quadrotor.urdf
 
 num_envs: 1024
 scene:

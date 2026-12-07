@@ -26,7 +26,7 @@ from tests_e2e.helpers import (
 
 
 def _reset_subset(env: object, env_ids: torch.Tensor) -> None:
-    """Reset a subset of environments via public Haique27Env API."""
+    """Reset a subset of environments via public QuadrotorEnv API."""
     if hasattr(env, "reset_idx"):
         env.reset_idx(env_ids)
     else:

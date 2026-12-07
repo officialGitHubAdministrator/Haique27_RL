@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable Isaac Lab 3.0 + RSL-RL 5.5.1 training script for Haique27_RL.
+"""Portable Isaac Lab 3.0 + RSL-RL 5.5.1 training script for Quadrotor_RL.
 
 Supports baseline, dr, and full Sim2Real modes, custom YAML configs (including
 rtx5060_smoke.yaml and rtx4090_full.yaml), checkpoint resumption, TensorBoard
@@ -45,7 +45,7 @@ def load_yaml_config(path: Path) -> dict[str, Any]:
 
 
 def apply_yaml_to_env_cfg(env_cfg: Any, yaml_data: dict[str, Any]) -> Any:
-    """Apply YAML configuration keys onto Haique27EnvCfg, handling nested dicts and aliases."""
+    """Apply YAML configuration keys onto QuadrotorEnvCfg, handling nested dicts and aliases."""
     alias_map = {
         "min_height": "ground_z_threshold",
     }
@@ -216,7 +216,7 @@ def save_training_curves_png(log_dir: Path, output_png: Path | None = None) -> P
         ax.set_ylabel(ylabel)
         ax.grid(True, alpha=0.3)
 
-    fig.suptitle("Haique27_RL Training Curves", fontsize=13)
+    fig.suptitle("Quadrotor_RL Training Curves", fontsize=13)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
     fig.savefig(str(out_path))
     plt.close(fig)
@@ -225,7 +225,7 @@ def save_training_curves_png(log_dir: Path, output_png: Path | None = None) -> P
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train Haique27 4-DoF CTBR quadrotor policy with Isaac Lab 3.0 and RSL-RL 5.5.1."
+        description="Train Quadrotor 4-DoF CTBR quadrotor policy with Isaac Lab 3.0 and RSL-RL 5.5.1."
     )
     parser.add_argument(
         "--mode",
@@ -379,13 +379,13 @@ def main(argv: list[str] | None = None) -> int:
         from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
         from rsl_rl.runners import OnPolicyRunner
 
-        from haique27_rl.envs import Haique27Env, Haique27EnvCfg
-        from haique27_rl.envs.agents.rsl_rl_ppo_cfg import Haique27PPORunnerCfg
+        from quadrotor_rl.envs import QuadrotorEnv, QuadrotorEnvCfg
+        from quadrotor_rl.envs.agents.rsl_rl_ppo_cfg import QuadrotorPPORunnerCfg
 
-        if hasattr(Haique27EnvCfg, "from_mode"):
-            env_cfg = Haique27EnvCfg.from_mode(resolved_mode)
+        if hasattr(QuadrotorEnvCfg, "from_mode"):
+            env_cfg = QuadrotorEnvCfg.from_mode(resolved_mode)
         else:
-            env_cfg = Haique27EnvCfg(mode=resolved_mode)
+            env_cfg = QuadrotorEnvCfg(mode=resolved_mode)
 
         apply_yaml_to_env_cfg(env_cfg, yaml_data)
         env_cfg.mode = resolved_mode
@@ -399,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dr_ramp_steps is not None and hasattr(env_cfg, "dr_ramp_steps"):
             env_cfg.dr_ramp_steps = int(args.dr_ramp_steps)
 
-        runner_cfg_obj = Haique27PPORunnerCfg()
+        runner_cfg_obj = QuadrotorPPORunnerCfg()
         runner_cfg = (
             runner_cfg_obj.to_dict()
             if hasattr(runner_cfg_obj, "to_dict")
@@ -420,12 +420,12 @@ def main(argv: list[str] | None = None) -> int:
             run_log_dir = args.log_dir.resolve()
         else:
             timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-            exp_name = str(runner_cfg.get("experiment_name", "haique27_ctbr"))
+            exp_name = str(runner_cfg.get("experiment_name", "quadrotor_ctbr"))
             suffix = f"_{args.run_name}" if args.run_name else ""
             run_log_dir = REPO_ROOT / "logs" / "rsl_rl" / exp_name / f"{timestamp}_{resolved_mode}{suffix}"
         run_log_dir.mkdir(parents=True, exist_ok=True)
 
-        env = Haique27Env(cfg=env_cfg)
+        env = QuadrotorEnv(cfg=env_cfg)
         clip_actions = runner_cfg.get("clip_actions")
         wrapped_env = RslRlVecEnvWrapper(env, clip_actions=clip_actions)
 

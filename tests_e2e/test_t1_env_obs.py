@@ -99,7 +99,7 @@ def test_t1_obs_04_se2_world_yaw_invariance(env_tracker) -> None:
     # Non-trivial 3D pose, velocity, and target
     base_pos = torch.tensor([1.2, -0.8, 1.8], dtype=torch.float32, device=env.device)
     base_vel = torch.tensor([0.7, -0.4, 0.2], dtype=torch.float32, device=env.device)
-    from haique27_rl.utils.math_utils import quat_from_euler_xyz_xyzw
+    from quadrotor_rl.utils.math_utils import quat_from_euler_xyz_xyzw
 
     base_quat = quat_from_euler_xyz_xyzw(
         torch.tensor(0.2, device=env.device),
@@ -289,7 +289,7 @@ def test_t1_task_01_reset_perturbs_attitude_vel_and_full_yaw_targets(env_tracker
     drone = get_drone_articulation(env)
 
     # Check initial attitude perturbations (projected_gravity_b != [0, 0, -1] for perturbed envs)
-    from haique27_rl.utils.math_utils import euler_xyz_from_quat_xyzw
+    from quadrotor_rl.utils.math_utils import euler_xyz_from_quat_xyzw
 
     r, p, _ = euler_xyz_from_quat_xyzw(drone.data.root_quat_w.torch)
     max_tilt_deg = float(torch.rad2deg(torch.maximum(r.abs(), p.abs())).max().item())
@@ -343,7 +343,7 @@ def test_t1_task_03_moving_target_evolves_smoothly(env_tracker) -> None:
     positions = []
     for _ in range(30):
         step_ctbr(env, hover_cmd)
-        assert hasattr(env, "target_pos_w"), "Haique27Env must expose public target_pos_w"
+        assert hasattr(env, "target_pos_w"), "QuadrotorEnv must expose public target_pos_w"
         positions.append(env.target_pos_w.clone())
 
     step_deltas = [
@@ -362,7 +362,7 @@ def test_t1_task_04_soft_tilt_penalty_above_45_deg(env_tracker) -> None:
     env = create_env(env_tracker, mode="baseline", num_envs=2)
     env.reset()
 
-    from haique27_rl.utils.math_utils import quat_from_euler_xyz_xyzw
+    from quadrotor_rl.utils.math_utils import quat_from_euler_xyz_xyzw
 
     pos = torch.tensor([[0.0, 0.0, 2.0], [0.0, 0.0, 2.0]], dtype=torch.float32, device=env.device)
     q10 = quat_from_euler_xyz_xyzw(
@@ -432,7 +432,7 @@ def test_t1_dr_01_full_mode_dr_bounds_and_variance(env_tracker) -> None:
         assert float(tg.std().item()) > 0.02
     if hasattr(env, "action_delay_steps"):
         ds = env.action_delay_steps
-        assert int(ds.min().item()) >= 4 and int(ds.max().item()) <= 9
+        assert int(ds.min().item()) >= 1 and int(ds.max().item()) <= 5
 
 
 @pytest.mark.e2e_tier1

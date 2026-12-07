@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic quantitative evaluation script for Haique27_RL policies.
+"""Deterministic quantitative evaluation script for Quadrotor_RL policies.
 
 Evaluates a trained RSL-RL 5.5.1 `.pt` checkpoint (or exported `.onnx` model)
 across both static 4-DoF waypoints and moving 3D targets, writes a machine-readable
@@ -31,8 +31,13 @@ import torch
 import yaml
 
 from export_onnx import load_rsl_rl_actor_from_checkpoint
-from haique27_rl.dynamics import action_to_ctbr, ctbr_to_raw_action
-from haique27_rl.utils.math_utils import wrap_angle_pi, yaw_from_quat_xyzw
+from quadrotor_rl.dynamics import action_to_ctbr, ctbr_to_raw_action
+from quadrotor_rl.utils.math_utils import (
+    euler_xyz_from_quat_xyzw,
+    projected_gravity_from_quat_xyzw,
+    wrap_angle_pi,
+    yaw_from_quat_xyzw,
+)
 from train import _resolve_repo_path, apply_yaml_to_env_cfg, load_yaml_config
 
 
@@ -61,7 +66,7 @@ def _get_drone(env: Any) -> Any:
         return env.drone
     if hasattr(env, "scene"):
         return env.scene["drone"]
-    raise AttributeError("Unable to locate drone articulation on Haique27Env")
+    raise AttributeError("Unable to locate drone articulation on QuadrotorEnv")
 
 
 def _classify_crashes(
@@ -187,6 +192,39 @@ class CTBRSmoothnessAccumulator:
         }
 
 
+def _collect_active_dr_summary(env: Any, drone: Any) -> dict[str, Any]:
+    """Capture actual active DR and transport delay statistics from the live environment."""
+    dt_phys = float(getattr(env, "physics_dt", 0.005))
+    masses = drone.data.body_mass.torch.sum(dim=-1)
+    summary: dict[str, Any] = {
+        "enable_domain_randomization": bool(getattr(env.cfg, "enable_domain_randomization", False)),
+        "enable_action_delay": bool(getattr(env.cfg, "enable_action_delay", False)),
+        "enable_wind": bool(getattr(env.cfg, "enable_wind", False)),
+        "enable_obs_noise": bool(getattr(env.cfg, "enable_obs_noise", False)),
+        "dr_scale": float(getattr(env, "dr_scale", 0.0)),
+        "mass_kg_min": float(masses.min().item()),
+        "mass_kg_mean": float(masses.mean().item()),
+        "mass_kg_max": float(masses.max().item()),
+    }
+    if hasattr(env, "thrust_gain"):
+        tg = env.thrust_gain
+        summary["thrust_gain_min"] = float(tg.min().item())
+        summary["thrust_gain_max"] = float(tg.max().item())
+    if hasattr(env, "com_offset"):
+        summary["com_offset_xy_mm_max"] = float(env.com_offset[:, :2].abs().max().item() * 1000.0)
+    if hasattr(env, "action_delay_steps"):
+        ds = env.action_delay_steps.float()
+        summary["action_delay_steps_min"] = int(ds.min().item())
+        summary["action_delay_steps_mean"] = float(ds.mean().item())
+        summary["action_delay_steps_max"] = int(ds.max().item())
+        summary["action_delay_ms_min"] = float(ds.min().item() * dt_phys * 1000.0)
+        summary["action_delay_ms_mean"] = float(ds.mean().item() * dt_phys * 1000.0)
+        summary["action_delay_ms_max"] = float(ds.max().item() * dt_phys * 1000.0)
+    if hasattr(env, "wind_sigma"):
+        summary["wind_sigma_max_n"] = float(env.wind_sigma.max().item())
+    return summary
+
+
 def evaluate_scenario(
     env: Any,
     scenario_name: str,
@@ -203,6 +241,7 @@ def evaluate_scenario(
 
     obs, _ = env.reset(seed=seed)
     drone = _get_drone(env)
+    active_dr = _collect_active_dr_summary(env, drone)
     device = env.device
     num_envs = int(env.num_envs)
     dt_policy = float(getattr(env, "step_dt", 0.02))
@@ -217,6 +256,13 @@ def evaluate_scenario(
     abs_yaw_err_sum = 0.0
     sample_count = 0
 
+    steady_start_step = min(int(round(2.0 / dt_policy)), max(0, steps // 3))
+    steady_tilt_series: list[np.ndarray] = []
+    steady_rp_omega_sq_sum = 0.0
+    steady_omega_sq_sum = 0.0
+    steady_pos_err_sum = 0.0
+    steady_sample_count = 0
+
     completed_timeouts = 0
     completed_crashes = 0
     crash_breakdown = {"ground_contact": 0, "flip": 0, "arena_exit": 0, "other": 0}
@@ -226,6 +272,7 @@ def evaluate_scenario(
     traj_t: list[float] = []
     traj_pos: list[np.ndarray] = []
     traj_tgt: list[np.ndarray] = []
+    traj_rpy_deg: list[np.ndarray] = []
     traj_yaw_deg: list[float] = []
     traj_tgt_yaw_deg: list[float] = []
     traj_pos_err: list[float] = []
@@ -253,7 +300,9 @@ def evaluate_scenario(
         quat_all = drone.data.root_link_quat_w.torch.clone()
         lin_vel_w_all = drone.data.root_link_lin_vel_w.torch.clone()
         ang_vel_b_all = drone.data.root_link_ang_vel_b.torch.clone()
-        yaw_all = yaw_from_quat_xyzw(quat_all)
+        roll_all, pitch_all, yaw_all = euler_xyz_from_quat_xyzw(quat_all)
+        g_b_all = projected_gravity_from_quat_xyzw(quat_all)
+        tilt_deg_all = torch.rad2deg(torch.acos(torch.clamp(-g_b_all[:, 2], min=-1.0, max=1.0)))
 
         tgt_pos_w = getattr(env, "target_pos_w", env.scene.env_origins)
         tgt_pos_local_all = tgt_pos_w - env.scene.env_origins
@@ -271,9 +320,26 @@ def evaluate_scenario(
         sample_count += num_envs
         last_pos_err_mean = float(torch.mean(pos_err_norm).item())
 
+        if step_idx >= steady_start_step:
+            steady_tilt_series.append(tilt_deg_all.detach().cpu().numpy().copy())
+            steady_rp_omega_sq_sum += float(torch.sum(ang_vel_b_all[:, :2] ** 2).item())
+            steady_omega_sq_sum += float(torch.sum(ang_vel_b_all ** 2).item())
+            steady_pos_err_sum += float(torch.sum(pos_err_norm).item())
+            steady_sample_count += num_envs
+
         traj_t.append(step_idx * dt_policy)
         traj_pos.append(pos_local_all[0].detach().cpu().numpy().copy())
         traj_tgt.append(tgt_pos_local_all[0].detach().cpu().numpy().copy())
+        traj_rpy_deg.append(
+            np.array(
+                [
+                    math.degrees(float(roll_all[0].item())),
+                    math.degrees(float(pitch_all[0].item())),
+                    math.degrees(float(yaw_all[0].item())),
+                ],
+                dtype=np.float32,
+            )
+        )
         traj_yaw_deg.append(float(math.degrees(yaw_all[0].item())))
         traj_tgt_yaw_deg.append(float(math.degrees(tgt_yaw_all[0].item())))
         traj_pos_err.append(float(pos_err_norm[0].item()))
@@ -320,6 +386,18 @@ def evaluate_scenario(
     crash_rate = float(completed_crashes) / float(total_episodes)
 
     denom = max(1, sample_count)
+    steady_denom = max(1, steady_sample_count)
+    if steady_tilt_series:
+        tilt_arr = np.stack(steady_tilt_series, axis=0)  # (T_steady, num_envs)
+        steady_tilt_mean_deg = float(np.mean(tilt_arr))
+        steady_tilt_std_deg = float(np.mean(np.std(tilt_arr, axis=0)))
+    else:
+        steady_tilt_mean_deg = 0.0
+        steady_tilt_std_deg = 0.0
+    steady_rp_omega_rms = float(math.sqrt(steady_rp_omega_sq_sum / (2.0 * steady_denom)))
+    steady_omega_rms = float(math.sqrt(steady_omega_sq_sum / (3.0 * steady_denom)))
+    steady_pos_err = float(steady_pos_err_sum / steady_denom)
+
     smooth_metrics = smoothness.summarize()
     metrics = {
         "scenario": scenario_name,
@@ -329,6 +407,11 @@ def evaluate_scenario(
         "pos_rmse_m": float(math.sqrt(sq_pos_err_sum / denom)),
         "mean_pos_error_m": float(abs_pos_err_sum / denom),
         "final_pos_error_m": float(last_pos_err_mean),
+        "steady_pos_error_m": steady_pos_err,
+        "steady_tilt_mean_deg": steady_tilt_mean_deg,
+        "steady_tilt_std_deg": steady_tilt_std_deg,
+        "steady_rp_omega_rms_rad_s": steady_rp_omega_rms,
+        "steady_omega_rms_rad_s": steady_omega_rms,
         "yaw_rmse_deg": float(math.sqrt(sq_yaw_err_sum / denom)),
         "mean_yaw_error_deg": float(abs_yaw_err_sum / denom),
         "timeout_rate": timeout_rate,
@@ -337,6 +420,7 @@ def evaluate_scenario(
         "crash_count": int(completed_crashes),
         "timeout_count": int(completed_timeouts),
         "crash_breakdown": crash_breakdown,
+        "active_dr": active_dr,
         **smooth_metrics,
     }
 
@@ -344,6 +428,7 @@ def evaluate_scenario(
         "t": np.asarray(traj_t, dtype=np.float32),
         "pos": np.asarray(traj_pos, dtype=np.float32),
         "target_pos": np.asarray(traj_tgt, dtype=np.float32),
+        "rpy_deg": np.asarray(traj_rpy_deg, dtype=np.float32),
         "yaw_deg": np.asarray(traj_yaw_deg, dtype=np.float32),
         "target_yaw_deg": np.asarray(traj_tgt_yaw_deg, dtype=np.float32),
         "pos_err_m": np.asarray(traj_pos_err, dtype=np.float32),
@@ -366,7 +451,7 @@ def save_eval_trajectory_plots(
     output_dir.mkdir(parents=True, exist_ok=True)
     out_png = output_dir / "eval_trajectories.png"
 
-    fig, axes = plt.subplots(2, 2, figsize=(13, 8.5), dpi=120)
+    fig, axes = plt.subplots(3, 2, figsize=(13, 12.0), dpi=120)
 
     # Panel 1: Static XYZ tracking (or first available scenario)
     primary_key = "static" if "static" in trajectories else next(iter(trajectories))
@@ -445,7 +530,36 @@ def save_eval_trajectory_plots(
     all_labels = [line.get_label() for line in all_lines]
     ax.legend(all_lines, all_labels, ncol=2, fontsize=8, loc="upper right")
 
-    fig.suptitle("Haique27_RL Deterministic Evaluation Diagnostics", fontsize=13)
+    # Panel 5: Primary scenario Roll / Pitch / Yaw attitude angles (deg)
+    ax = axes[2, 0]
+    if "rpy_deg" in tr_p and tr_p["rpy_deg"].size > 0:
+        ax.plot(tr_p["t"], tr_p["rpy_deg"][:, 0], label="roll (deg)")
+        ax.plot(tr_p["t"], tr_p["rpy_deg"][:, 1], label="pitch (deg)")
+    ax.set_title(f"{primary_key.capitalize()} Attitude Roll / Pitch (env 0)")
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Angle (deg)")
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3)
+
+    # Panel 6: Secondary scenario Roll / Pitch (or Yaw tracking if single scenario)
+    ax = axes[2, 1]
+    if "moving" in trajectories and "rpy_deg" in trajectories["moving"] and trajectories["moving"]["rpy_deg"].size > 0:
+        tr_m = trajectories["moving"]
+        ax.plot(tr_m["t"], tr_m["rpy_deg"][:, 0], label="roll (deg)")
+        ax.plot(tr_m["t"], tr_m["rpy_deg"][:, 1], label="pitch (deg)")
+        ax.set_title("Moving Attitude Roll / Pitch (env 0)")
+        ax.set_ylabel("Angle (deg)")
+        ax.legend(fontsize=8)
+    else:
+        ax.plot(tr_p["t"], tr_p["yaw_deg"], label="drone_yaw")
+        ax.plot(tr_p["t"], tr_p["target_yaw_deg"], linestyle="--", label="target_yaw")
+        ax.set_title(f"{primary_key.capitalize()} Yaw Tracking (env 0)")
+        ax.set_ylabel("Yaw (deg)")
+        ax.legend(fontsize=8)
+    ax.set_xlabel("Time (s)")
+    ax.grid(True, alpha=0.3)
+
+    fig.suptitle("Quadrotor_RL Deterministic Evaluation Diagnostics", fontsize=13)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
     fig.savefig(str(out_png))
     plt.close(fig)
@@ -454,7 +568,7 @@ def save_eval_trajectory_plots(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Deterministic evaluation for Haique27_RL across static and moving 4-DoF targets."
+        description="Deterministic evaluation for Quadrotor_RL across static and moving 4-DoF targets."
     )
     parser.add_argument(
         "--checkpoint",
@@ -526,6 +640,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=0,
         help="DR ramp steps during evaluation (default: 0 for immediate full DR).",
+    )
+    parser.add_argument(
+        "--enable_delay",
+        action="store_true",
+        default=False,
+        help="Force-enable action delay even in baseline mode.",
+    )
+    parser.add_argument(
+        "--disable_delay",
+        action="store_true",
+        default=False,
+        help="Force-disable action delay (0 ms) even in dr/full mode.",
+    )
+    parser.add_argument(
+        "--delay_steps",
+        type=int,
+        default=None,
+        help="Force an exact fixed action delay in 200 Hz physics steps (0..9, i.e. 0..45 ms).",
+    )
+    parser.add_argument(
+        "--disable_wind",
+        action="store_true",
+        default=False,
+        help="Force-disable OU wind disturbance during evaluation.",
+    )
+    parser.add_argument(
+        "--disable_noise",
+        action="store_true",
+        default=False,
+        help="Force-disable actor sensor observation noise during evaluation.",
     )
     parser.add_argument(
         "--headless",
@@ -628,12 +772,12 @@ def main(argv: list[str] | None = None) -> int:
 
     env = None
     try:
-        from haique27_rl.envs import Haique27Env, Haique27EnvCfg
+        from quadrotor_rl.envs import QuadrotorEnv, QuadrotorEnvCfg
 
-        if hasattr(Haique27EnvCfg, "from_mode"):
-            env_cfg = Haique27EnvCfg.from_mode(resolved_mode)
+        if hasattr(QuadrotorEnvCfg, "from_mode"):
+            env_cfg = QuadrotorEnvCfg.from_mode(resolved_mode)
         else:
-            env_cfg = Haique27EnvCfg(mode=resolved_mode)
+            env_cfg = QuadrotorEnvCfg(mode=resolved_mode)
 
         apply_yaml_to_env_cfg(env_cfg, yaml_data)
         env_cfg.mode = resolved_mode
@@ -644,8 +788,24 @@ def main(argv: list[str] | None = None) -> int:
             env_cfg.dr_ramp_steps = int(args.dr_ramp_steps)
         if hasattr(env_cfg, "seed"):
             env_cfg.seed = int(args.seed)
+        if args.disable_delay:
+            env_cfg.enable_action_delay = False
+            env_cfg.baseline_action_delay_steps = 0
+        elif args.delay_steps is not None:
+            d = int(args.delay_steps)
+            env_cfg.enable_action_delay = d > 0
+            env_cfg.action_delay_steps_range = (d, d)
+            env_cfg.baseline_action_delay_steps = d
+        elif args.enable_delay:
+            env_cfg.enable_action_delay = True
+            if env_cfg.action_delay_steps_range == (0, 0):
+                env_cfg.action_delay_steps_range = (1, 5)
+        if args.disable_wind:
+            env_cfg.enable_wind = False
+        if args.disable_noise:
+            env_cfg.enable_obs_noise = False
 
-        env = Haique27Env(cfg=env_cfg)
+        env = QuadrotorEnv(cfg=env_cfg)
         if actor_pt is not None:
             actor_pt = actor_pt.to(device=env.device).eval()
 
@@ -681,6 +841,11 @@ def main(argv: list[str] | None = None) -> int:
         overall_delta_thrust = float(np.mean([m["mean_action_delta_thrust"] for m in scenario_metrics.values()]))
         overall_rms_rate = float(np.mean([m["rms_rate_cmd_rad_s"] for m in scenario_metrics.values()]))
         overall_rail_sat = float(np.mean([m["rail_saturation_frac"] for m in scenario_metrics.values()]))
+        overall_steady_tilt_std = float(np.mean([m["steady_tilt_std_deg"] for m in scenario_metrics.values()]))
+        overall_steady_rp_omega = float(np.mean([m["steady_rp_omega_rms_rad_s"] for m in scenario_metrics.values()]))
+        overall_steady_omega = float(np.mean([m["steady_omega_rms_rad_s"] for m in scenario_metrics.values()]))
+        overall_steady_pos_err = float(np.mean([m["steady_pos_error_m"] for m in scenario_metrics.values()]))
+        first_dr = next(iter(scenario_metrics.values())).get("active_dr", {})
 
         output_dir = (args.output_dir or (REPO_ROOT / "logs" / "eval")).resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -693,10 +858,15 @@ def main(argv: list[str] | None = None) -> int:
             "seed": int(args.seed),
             "num_envs": int(args.num_envs),
             "steps_per_scenario": steps_per_scenario,
+            "active_dr": first_dr,
             "timeout_rate": overall_timeout_rate,
             "survival_rate": overall_timeout_rate,
             "crash_rate": overall_crash_rate,
             "overall_pos_rmse_m": overall_pos_rmse,
+            "overall_steady_pos_error_m": overall_steady_pos_err,
+            "overall_steady_tilt_std_deg": overall_steady_tilt_std,
+            "overall_steady_rp_omega_rms_rad_s": overall_steady_rp_omega,
+            "overall_steady_omega_rms_rad_s": overall_steady_omega,
             "overall_mean_yaw_error_deg": overall_yaw_deg,
             "mean_action_delta_rate_rad_s": overall_delta_rate,
             "mean_action_delta_thrust": overall_delta_thrust,
@@ -714,8 +884,19 @@ def main(argv: list[str] | None = None) -> int:
         summary_path = output_dir / "eval_summary.json"
         summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
         print(
+            f"[eval] Active DR | dr={first_dr.get('enable_domain_randomization')} "
+            f"delay={first_dr.get('action_delay_ms_min', 0.0):.0f}-{first_dr.get('action_delay_ms_max', 0.0):.0f}ms "
+            f"(mean={first_dr.get('action_delay_ms_mean', 0.0):.1f}ms) | "
+            f"mass={first_dr.get('mass_kg_min', 0.0):.2f}-{first_dr.get('mass_kg_max', 0.0):.2f}kg | "
+            f"tg={first_dr.get('thrust_gain_min', 1.0):.2f}-{first_dr.get('thrust_gain_max', 1.0):.2f} | "
+            f"wind_max={first_dr.get('wind_sigma_max_n', 0.0):.2f}N | noise={first_dr.get('enable_obs_noise')}"
+        )
+        print(
             f"[eval] Done | mode={resolved_mode} | survival={overall_timeout_rate * 100:.1f}% | "
-            f"pos_rmse={overall_pos_rmse:.3f} m | yaw_err={overall_yaw_deg:.2f} deg | "
+            f"pos_rmse={overall_pos_rmse:.3f} m (steady={overall_steady_pos_err:.3f} m) | "
+            f"yaw_err={overall_yaw_deg:.2f} deg | "
+            f"steady_tilt_std={overall_steady_tilt_std:.2f} deg | "
+            f"steady_rp_w_rms={overall_steady_rp_omega:.3f} rad/s | "
             f"d_rate={overall_delta_rate:.3f} rad/s | d_thr={overall_delta_thrust:.4f} | "
             f"rms_rate={overall_rms_rate:.3f} rad/s | sat={overall_rail_sat * 100:.1f}% | "
             f"json={summary_path} | plot={plot_png}"

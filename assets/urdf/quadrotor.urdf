@@ -1,0 +1,234 @@
+<?xml version="1.0"?>
+<!--
+  Quadrotor 7-inch Quadrotor Parametric URDF
+  Frame Convention: FLU (+X Forward, +Y Left, +Z Up)
+  Geometry: GEPRC GEP-Mark4 7" X-frame (295 mm diagonal wheelbase, 0.1475 m arm length, +-0.104298 m motor XY)
+  Nominal AUW: 1.200 kg (virtual root base = 0.001 kg + base_link = 1.199 kg)
+  Inertia (base_link, CoM at (0, 0, 0)): diag(0.004102, 0.005349, 0.007406) kg*m^2
+  Cloud-independent: zero external meshes, zero remote or package URIs.
+-->
+<robot name="quadrotor">
+
+  <material name="carbon_black">
+    <color rgba="0.12 0.12 0.14 1.0"/>
+  </material>
+  <material name="motor_titanium">
+    <color rgba="0.45 0.48 0.52 1.0"/>
+  </material>
+  <material name="prop_front_orange">
+    <color rgba="0.92 0.36 0.10 0.72"/>
+  </material>
+  <material name="prop_rear_slate">
+    <color rgba="0.22 0.25 0.30 0.72"/>
+  </material>
+  <material name="stack_gold">
+    <color rgba="0.80 0.62 0.18 1.0"/>
+  </material>
+  <material name="jetson_green">
+    <color rgba="0.18 0.55 0.28 1.0"/>
+  </material>
+  <material name="gps_grey">
+    <color rgba="0.32 0.34 0.38 1.0"/>
+  </material>
+  <material name="battery_blue">
+    <color rgba="0.12 0.32 0.72 1.0"/>
+  </material>
+
+  <!-- Virtual root link for clean Isaac Lab 3.0 floating-base articulation -->
+  <link name="base">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.001"/>
+      <inertia ixx="1e-6" ixy="0.0" ixz="0.0" iyy="1e-6" iyz="0.0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <joint name="base_joint" type="fixed">
+    <parent link="base"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Physical airframe & payload body (FLU frame) -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.199"/>
+      <inertia ixx="0.004102" ixy="0.0" ixz="0.0" iyy="0.005349" iyz="0.0" izz="0.007406"/>
+    </inertial>
+
+    <!-- Collision geometries: central envelope + 4 X-frame arms -->
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.21 0.10 0.095"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.052149 0.052149 -0.004" rpy="0 0 0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.008"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.052149 -0.052149 -0.004" rpy="0 0 -0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.008"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.052149 0.052149 -0.004" rpy="0 0 -0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.008"/>
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.052149 -0.052149 -0.004" rpy="0 0 0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.008"/>
+      </geometry>
+    </collision>
+
+    <!-- Visual: center carbon plates -->
+    <visual>
+      <origin xyz="0 0 -0.004" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.21 0.08 0.028"/>
+      </geometry>
+      <material name="carbon_black"/>
+    </visual>
+
+    <!-- Visual: 4 carbon arms -->
+    <visual>
+      <origin xyz="0.052149 0.052149 -0.004" rpy="0 0 0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.005"/>
+      </geometry>
+      <material name="carbon_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0.052149 -0.052149 -0.004" rpy="0 0 -0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.005"/>
+      </geometry>
+      <material name="carbon_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.052149 0.052149 -0.004" rpy="0 0 -0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.005"/>
+      </geometry>
+      <material name="carbon_black"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.052149 -0.052149 -0.004" rpy="0 0 0.785398"/>
+      <geometry>
+        <box size="0.165 0.022 0.005"/>
+      </geometry>
+      <material name="carbon_black"/>
+    </visual>
+
+    <!-- Visual: 4 T-Motor F90 KV1300 bells -->
+    <visual>
+      <origin xyz="0.104298 0.104298 0.015" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0175" length="0.032"/>
+      </geometry>
+      <material name="motor_titanium"/>
+    </visual>
+    <visual>
+      <origin xyz="0.104298 -0.104298 0.015" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0175" length="0.032"/>
+      </geometry>
+      <material name="motor_titanium"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.104298 0.104298 0.015" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0175" length="0.032"/>
+      </geometry>
+      <material name="motor_titanium"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.104298 -0.104298 0.015" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0175" length="0.032"/>
+      </geometry>
+      <material name="motor_titanium"/>
+    </visual>
+
+    <!-- Visual: 4 HQProp 70403 7-inch (R = 0.0889 m) rotor discs -->
+    <visual>
+      <origin xyz="0.104298 0.104298 0.030" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0889" length="0.006"/>
+      </geometry>
+      <material name="prop_front_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.104298 -0.104298 0.030" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0889" length="0.006"/>
+      </geometry>
+      <material name="prop_front_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.104298 0.104298 0.030" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0889" length="0.006"/>
+      </geometry>
+      <material name="prop_rear_slate"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.104298 -0.104298 0.030" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.0889" length="0.006"/>
+      </geometry>
+      <material name="prop_rear_slate"/>
+    </visual>
+
+    <!-- Visual: 60A 4-in-1 ESC + MicoAir743 avionics stack -->
+    <visual>
+      <origin xyz="0 0 0.006" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.048 0.048 0.022"/>
+      </geometry>
+      <material name="stack_gold"/>
+    </visual>
+
+    <!-- Visual: Jetson Orin Nano 8GB + carrier + heatsink -->
+    <visual>
+      <origin xyz="0.016016 0 0.038" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.105 0.082 0.034"/>
+      </geometry>
+      <material name="jetson_green"/>
+    </visual>
+
+    <!-- Visual: M9N GPS mast + puck -->
+    <visual>
+      <origin xyz="-0.055 0 0.055" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.006" length="0.045"/>
+      </geometry>
+      <material name="gps_grey"/>
+    </visual>
+    <visual>
+      <origin xyz="-0.055 0 0.082" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.022" length="0.014"/>
+      </geometry>
+      <material name="gps_grey"/>
+    </visual>
+
+    <!-- Visual: 6S LiPo belly pack -->
+    <visual>
+      <origin xyz="-0.002264 0 -0.026140" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.138 0.046 0.044"/>
+      </geometry>
+      <material name="battery_blue"/>
+    </visual>
+  </link>
+</robot>

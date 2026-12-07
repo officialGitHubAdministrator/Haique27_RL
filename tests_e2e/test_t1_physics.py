@@ -31,7 +31,7 @@ from tests_e2e.helpers import (
     step_ctbr,
 )
 
-URDF_PATH = REPO_ROOT / "assets" / "urdf" / "haique27.urdf"
+URDF_PATH = REPO_ROOT / "assets" / "urdf" / "quadrotor.urdf"
 THRUST_BENCH_PATH = REPO_ROOT / "assets" / "thrust_bench" / "motor_prop_hq70403_f90.json"
 
 
@@ -129,7 +129,7 @@ def test_t1_urdf_04_cloud_free_uris() -> None:
 @pytest.mark.e2e_tier1
 @pytest.mark.isaaclab
 def test_t1_urdf_05_isaaclab_cloud_free_spawn_and_mass(env_tracker) -> None:
-    """T1-URDF-05: Spawn Haique27Env cleanly without Nucleus; check PhysX mass and ground plane."""
+    """T1-URDF-05: Spawn QuadrotorEnv cleanly without Nucleus; check PhysX mass and ground plane."""
     env = create_env(env_tracker, mode="baseline", num_envs=4)
     env.reset()
     drone = get_drone_articulation(env)
@@ -152,7 +152,7 @@ def test_t1_urdf_05_isaaclab_cloud_free_spawn_and_mass(env_tracker) -> None:
 @pytest.mark.e2e_tier1
 @pytest.mark.isaaclab
 def test_t1_dyn_01_timing_50hz_policy_200hz_physics(env_tracker) -> None:
-    """T1-DYN-01: Verify Haique27EnvCfg runs >= 200 Hz inner loop and 50 Hz RL step."""
+    """T1-DYN-01: Verify QuadrotorEnvCfg runs >= 200 Hz inner loop and 50 Hz RL step."""
     env = create_env(env_tracker, mode="baseline", num_envs=4)
     dt = float(env.cfg.sim.dt)
     decimation = int(env.cfg.decimation)
@@ -166,7 +166,7 @@ def test_t1_dyn_01_timing_50hz_policy_200hz_physics(env_tracker) -> None:
 @pytest.mark.kitless
 def test_t1_dyn_02_propulsion_first_order_lag_step_response() -> None:
     """T1-DYN-02: PropulsionModel steps monotonically from 0 N to 10 N without instant jump."""
-    from haique27_rl.dynamics import PropulsionCfg, PropulsionModel
+    from quadrotor_rl.dynamics import PropulsionCfg, PropulsionModel
 
     cfg = PropulsionCfg(motor_tau=0.030)
     prop = PropulsionModel(cfg, num_envs=2, device="cpu")
@@ -192,7 +192,7 @@ def test_t1_dyn_02_propulsion_first_order_lag_step_response() -> None:
 @pytest.mark.kitless
 def test_t1_dyn_03_mixer_hover_allocation_and_roundtrip() -> None:
     """T1-DYN-03: QuadrotorMixer allocates 11.77 N evenly and reconstructs exact wrench."""
-    from haique27_rl.dynamics import QuadrotorMixer, QuadrotorMixerCfg
+    from quadrotor_rl.dynamics import QuadrotorMixer, QuadrotorMixerCfg
 
     mixer = QuadrotorMixer(QuadrotorMixerCfg(), device="cpu")
     collective = torch.tensor([11.77, 25.0], dtype=torch.float32)
@@ -211,7 +211,7 @@ def test_t1_dyn_03_mixer_hover_allocation_and_roundtrip() -> None:
 @pytest.mark.kitless
 def test_t1_dyn_04_rate_controller_axis_signs_and_zero_error() -> None:
     """T1-DYN-04: RateController returns zero at zero error and positive torques for +FLU commands."""
-    from haique27_rl.dynamics import RateController, RateControllerCfg
+    from quadrotor_rl.dynamics import RateController, RateControllerCfg
 
     ctrl = RateController(RateControllerCfg(), num_envs=4, device="cpu")
     ctrl.reset()
@@ -236,7 +236,7 @@ def test_t1_dyn_04_rate_controller_axis_signs_and_zero_error() -> None:
 @pytest.mark.kitless
 def test_t1_dyn_05_propulsion_constants_and_datasheet_alignment() -> None:
     """T1-DYN-05: Verify F90 datasheet JSON, quad max thrust 92.63 N, TWR ~7.87, tau_hover < 0.15."""
-    from haique27_rl.dynamics import PropulsionCfg, PropulsionModel
+    from quadrotor_rl.dynamics import PropulsionCfg, PropulsionModel
 
     with THRUST_BENCH_PATH.open("r", encoding="utf-8") as f:
         bench = json.load(f)
@@ -264,7 +264,7 @@ def test_t1_dyn_05_propulsion_constants_and_datasheet_alignment() -> None:
 @pytest.mark.kitless
 def test_t1_aero_01_ground_effect_near_vs_far() -> None:
     """T1-AERO-01: Cheeseman-Bennett ground effect > 1.02 at z=0.15 m, > 1.01 at z=0.20 m, and ~1.0 at z=5.0 m."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     aero = AerodynamicsModel(AerodynamicsCfg(enable_ground_effect=True), num_envs=3, device="cpu")
     ge = aero.compute_ground_effect_factor(torch.tensor([0.15, 0.20, 5.0], dtype=torch.float32))
@@ -278,7 +278,7 @@ def test_t1_aero_01_ground_effect_near_vs_far() -> None:
 @pytest.mark.kitless
 def test_t1_aero_02_body_drag_opposes_velocity() -> None:
     """T1-AERO-02: Body drag is zero at rest and opposes velocity vector when moving."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     aero = AerodynamicsModel(AerodynamicsCfg(), num_envs=2, device="cpu")
     vel = torch.tensor([[0.0, 0.0, 0.0], [5.0, -3.0, 2.0]], dtype=torch.float32)
@@ -292,7 +292,7 @@ def test_t1_aero_02_body_drag_opposes_velocity() -> None:
 @pytest.mark.kitless
 def test_t1_aero_03_quadratic_drag_superlinear_scaling() -> None:
     """T1-AERO-03: Doubling high body velocity increases drag magnitude > 2x due to quadratic term."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     aero = AerodynamicsModel(AerodynamicsCfg(drag_linear=0.12, drag_quadratic=0.05), num_envs=2, device="cpu")
     vel = torch.tensor([[2.0, 0.0, 0.0], [4.0, 0.0, 0.0]], dtype=torch.float32)
@@ -306,7 +306,7 @@ def test_t1_aero_03_quadratic_drag_superlinear_scaling() -> None:
 @pytest.mark.kitless
 def test_t1_aero_04_ou_wind_correlated_and_bounded() -> None:
     """T1-AERO-04: OU wind with wind_sigma > 0 produces finite, temporally correlated disturbances."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     torch.manual_seed(7)
     aero = AerodynamicsModel(AerodynamicsCfg(enable_wind=True, wind_theta=0.5, wind_sigma=1.5), num_envs=32, device="cpu")
@@ -329,7 +329,7 @@ def test_t1_aero_04_ou_wind_correlated_and_bounded() -> None:
 @pytest.mark.kitless
 def test_t1_aero_05_ou_wind_disabled_in_baseline() -> None:
     """T1-AERO-05: OU wind remains identically 0.0 when wind is disabled."""
-    from haique27_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
+    from quadrotor_rl.dynamics import AerodynamicsCfg, AerodynamicsModel
 
     aero = AerodynamicsModel(AerodynamicsCfg(enable_wind=False, wind_sigma=0.0), num_envs=8, device="cpu")
     aero.reset()
@@ -443,7 +443,7 @@ def test_t1_s2r_03_no_hidden_tilt_compensation(env_tracker) -> None:
 @pytest.mark.kitless
 def test_t1_s2r_04_quat_xyzw_wxyz_roundtrip() -> None:
     """T1-S2R-04: Verify quat_xyzw_to_wxyz and quat_wxyz_to_xyzw exactness & roundtrip."""
-    from haique27_rl.utils.math_utils import quat_wxyz_to_xyzw, quat_xyzw_to_wxyz
+    from quadrotor_rl.utils.math_utils import quat_wxyz_to_xyzw, quat_xyzw_to_wxyz
 
     ident_xyzw = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=torch.float32)
     ident_wxyz = quat_xyzw_to_wxyz(ident_xyzw)
@@ -460,7 +460,7 @@ def test_t1_s2r_04_quat_xyzw_wxyz_roundtrip() -> None:
 @pytest.mark.kitless
 def test_t1_s2r_05_flu_frd_rate_conversion() -> None:
     """T1-S2R-05: Verify flu_to_frd_rates and frd_to_flu_rates follow diag(1, -1, -1)."""
-    from haique27_rl.utils.math_utils import flu_to_frd_rates, frd_to_flu_rates
+    from quadrotor_rl.utils.math_utils import flu_to_frd_rates, frd_to_flu_rates
 
     rates = torch.tensor([1.2, -0.5, 0.8], dtype=torch.float32)
     frd = flu_to_frd_rates(rates)

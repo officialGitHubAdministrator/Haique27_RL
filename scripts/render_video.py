@@ -30,8 +30,8 @@ import numpy as np
 import torch
 
 from export_onnx import load_rsl_rl_actor_from_checkpoint
-from haique27_rl.dynamics import action_to_ctbr, ctbr_to_raw_action
-from haique27_rl.utils.math_utils import wrap_angle_pi, yaw_from_quat_xyzw
+from quadrotor_rl.dynamics import action_to_ctbr, ctbr_to_raw_action
+from quadrotor_rl.utils.math_utils import wrap_angle_pi, yaw_from_quat_xyzw
 from train import _resolve_repo_path, apply_yaml_to_env_cfg, load_yaml_config
 
 
@@ -110,9 +110,9 @@ def main(argv: list[str] | None = None) -> int:
 
     env = None
     try:
-        from haique27_rl.envs import Haique27Env, Haique27EnvCfg
+        from quadrotor_rl.envs import QuadrotorEnv, QuadrotorEnvCfg
 
-        env_cfg = Haique27EnvCfg.from_mode(args.mode) if hasattr(Haique27EnvCfg, "from_mode") else Haique27EnvCfg(mode=args.mode)
+        env_cfg = QuadrotorEnvCfg.from_mode(args.mode) if hasattr(QuadrotorEnvCfg, "from_mode") else QuadrotorEnvCfg(mode=args.mode)
         apply_yaml_to_env_cfg(env_cfg, yaml_data)
         env_cfg.mode = args.mode
         env_cfg.task_mode = args.task_mode
@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(env_cfg, "seed"):
             env_cfg.seed = int(args.seed)
 
-        env = Haique27Env(cfg=env_cfg)
+        env = QuadrotorEnv(cfg=env_cfg)
         if actor_pt is not None:
             actor_pt = actor_pt.to(device=env.device).eval()
 

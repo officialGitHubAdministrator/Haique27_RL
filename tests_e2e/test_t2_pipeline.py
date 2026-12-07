@@ -353,7 +353,7 @@ def test_t2_port_01_zero_home_paths_in_docs_tests_vscode() -> None:
 @pytest.mark.kitless
 def test_t2_port_02_px4_params_safety_and_hover_bounds() -> None:
     """T2-PORT-02: PX4 params YAML aligns with COM_OF_LOSS_T=0.5 and tau_hover ~ 0.127 < 0.15."""
-    px4 = load_yaml(REPO_ROOT / "configs" / "px4" / "haique27_px4_params.yaml")
+    px4 = load_yaml(REPO_ROOT / "configs" / "px4" / "quadrotor_px4_params.yaml")
     flat = json.dumps(px4)
     assert "0.5" in flat
     # Search for hover_thrust / min_thrust / max_thrust / max_rate regardless of top-level nesting
@@ -400,10 +400,10 @@ def test_t2_port_04_run_4090_script_flags_and_portability() -> None:
 @pytest.mark.e2e_tier2
 @pytest.mark.kitless
 def test_t2_port_05_pyproject_package_and_isaaclab_entry_point() -> None:
-    """T2-PORT-05: pyproject.toml defines haique27-rl and importable isaaclab.tasks entry point."""
+    """T2-PORT-05: pyproject.toml defines quadrotor-rl and importable isaaclab.tasks entry point."""
     with (REPO_ROOT / "pyproject.toml").open("rb") as f:
         data = tomllib.load(f)
-    assert data["project"]["name"] == "haique27-rl"
+    assert data["project"]["name"] == "quadrotor-rl"
     eps = data["project"]["entry-points"]["isaaclab.tasks"]
     assert eps, "Missing [project.entry-points.'isaaclab.tasks']"
     target_mod = next(iter(eps.values())).split(":")[0]

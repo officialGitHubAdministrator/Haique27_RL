@@ -1,13 +1,13 @@
 # 接口契约（v5）
 
-训练侧 `Haique27_RL`（Isaac Lab 3.0）与机载侧 `DRONE_Workspace` 的数据合同，与机载侧 `haique_interfaces` 消息定义及 `policy_runner_node` 发布语义对齐。
+训练侧 `Quadrotor_RL`（Isaac Lab 3.0）与机载侧 `DRONE_Workspace` 的数据合同，与机载侧 `haique_interfaces` 消息定义及 `policy_runner_node` 发布语义对齐。
 
 > **跨仓库迁移提示（v4 → v5）**：
 > 机载侧 `DRONE_Workspace`（`policy_runner_node.py` / `DroneObservation.msg`）当前仍为 v4 实现（`OBS_DIM = 17`、`min_thrust = 0.15`、`hover_thrust = 0.58`）。在实机部署 v5 导出模型前，`DRONE_Workspace` **必须**同步升级为：
 > 1. 72 维（`4 × 18D`、`80 ms` @ 50 Hz）SE(2)-不变 FLU 观测历史栈；
 > 2. 显式按字段名处理 `XYZW` ↔ `WXYZ` 四元数转换；
 > 3. 将推力参数调整为 `min_thrust <= 0.05`（推荐 `0.05`）与实测标定值 `hover_thrust ≈ 0.127`。
-> 本次 `Haique27_RL` 仅更新训练/仿真/导出侧及本契约文档，不修改 `DRONE_Workspace`。
+> 本次 `Quadrotor_RL` 仅更新训练/仿真/导出侧及本契约文档，不修改 `DRONE_Workspace`。
 
 ---
 
@@ -21,7 +21,7 @@
 
 ### 四元数约定（`XYZW` vs `WXYZ`）
 
-- **仿真器（Isaac Lab 3.0.0）与 `haique27_rl.utils.math_utils`**：原生采用 **`(x, y, z, w)`（`XYZW`）** Hamilton 单位四元数（`body -> world`），单位四元数为 `[0, 0, 0, 1]`。
+- **仿真器（Isaac Lab 3.0.0）与 `quadrotor_rl.utils.math_utils`**：原生采用 **`(x, y, z, w)`（`XYZW`）** Hamilton 单位四元数（`body -> world`），单位四元数为 `[0, 0, 0, 1]`。
 - **ROS 2 `geometry_msgs/Quaternion`**：字段为 `x, y, z, w`（`XYZW` 顺序）。
 - **PX4 `VehicleOdometry.q` 与旧版数组序列化**：采用 `[w, x, y, z]`（`WXYZ`）。跨边界必须通过 `quat_xyzw_to_wxyz` / `quat_wxyz_to_xyzw` 或按字段名（`q.x, q.y, q.z, q.w`）显式转换，严禁盲目按数组下标拷贝。
 - **策略输入**：v5 策略观测 **不直接输入原始四元数 `q`**，而是输入机体系重力投影 `projected_gravity_b` 与连续偏航误差 `[cos(Δψ), sin(Δψ)]`，从而严格保证世界系偏航 SE(2) 不变性。
@@ -74,7 +74,7 @@
 
 ### 3.2 `action_to_ctbr` 与 `ctbr_to_raw_action` 映射定义
 
-为使 PPO 初始化 $a_3 \sim \mathcal{N}(0, 1)$ 的零动作位于悬停推力附近（避免在 `TWR = 7.87` 下起飞即以 $\sim 4\text{g}$ 冲天），原始策略输出 $\mathbf{a} \in [-1, 1]^4$ 与物理 CTBR 指令 $\mathbf{u}_{\text{ctbr}} = [w_{x,\text{cmd}}, w_{y,\text{cmd}}, w_{z,\text{cmd}}, \tau_{\text{cmd}}]$ 之间采用如下无质量泄漏、无隐藏倾角补偿（无 $1/\cos(\text{tilt})$）的确定性双射映射（实现于 `haique27_rl.dynamics.propulsion`）：
+为使 PPO 初始化 $a_3 \sim \mathcal{N}(0, 1)$ 的零动作位于悬停推力附近（避免在 `TWR = 7.87` 下起飞即以 $\sim 4\text{g}$ 冲天），原始策略输出 $\mathbf{a} \in [-1, 1]^4$ 与物理 CTBR 指令 $\mathbf{u}_{\text{ctbr}} = [w_{x,\text{cmd}}, w_{y,\text{cmd}}, w_{z,\text{cmd}}, \tau_{\text{cmd}}]$ 之间采用如下无质量泄漏、无隐藏倾角补偿（无 $1/\cos(\text{tilt})$）的确定性双射映射（实现于 `quadrotor_rl.dynamics.propulsion`）：
 
 - **前向映射 `action_to_ctbr(raw_action, max_rate=3.0, thrust_mapping="cubic")`**：
   1. 先对原始网络输出逐分量截断：$\tilde{\mathbf{a}} = \operatorname{clamp}(\mathbf{a}, -1.0, +1.0)$。

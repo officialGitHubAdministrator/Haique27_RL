@@ -31,8 +31,8 @@ import torch
 from isaaclab.app import add_launcher_args, launch_simulation
 
 from export_onnx import load_rsl_rl_actor_from_checkpoint
-from haique27_rl.dynamics import ctbr_to_raw_action
-from haique27_rl.envs import Haique27Env, Haique27EnvCfg
+from quadrotor_rl.dynamics import ctbr_to_raw_action
+from quadrotor_rl.envs import QuadrotorEnv, QuadrotorEnvCfg
 from train import _resolve_repo_path, apply_yaml_to_env_cfg, load_yaml_config
 
 
@@ -260,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
 
     os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
 
-    env_cfg = Haique27EnvCfg.from_mode(args.mode) if hasattr(Haique27EnvCfg, "from_mode") else Haique27EnvCfg(mode=args.mode)
+    env_cfg = QuadrotorEnvCfg.from_mode(args.mode) if hasattr(QuadrotorEnvCfg, "from_mode") else QuadrotorEnvCfg(mode=args.mode)
     apply_yaml_to_env_cfg(env_cfg, yaml_data)
     env_cfg.mode = args.mode
     env_cfg.task_mode = args.task_mode
@@ -286,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         import omni.kit.app
 
         kit_app = omni.kit.app.get_app()
-        env = Haique27Env(cfg=env_cfg)
+        env = QuadrotorEnv(cfg=env_cfg)
         ui_sync: dict[str, object] = {}
         _ui_win = _build_target_ui(state, ui_sync)
         _sync_ui_models(state, ui_sync)

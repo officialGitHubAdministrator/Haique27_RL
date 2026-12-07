@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export an RSL-RL 5.5.1 Haique27 checkpoint to a single-file ONNX opset 16 graph.
+"""Export an RSL-RL 5.5.1 Quadrotor checkpoint to a single-file ONNX opset 16 graph.
 
 This script runs 100% kitless on CPU without Isaac Sim or GPU dependencies.
 It fuses EmpiricalNormalization (inside the RSL-RL actor) and physical FLU CTBR
@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 import yaml
 
-from haique27_rl.dynamics import action_to_ctbr
+from quadrotor_rl.dynamics import action_to_ctbr
 
 DEFAULT_OBS_DIM = 72
 DEFAULT_ACTION_DIM = 4
@@ -34,7 +34,7 @@ DEFAULT_MAX_RATE = 3.0
 DEFAULT_THRUST_MAPPING = "cubic"
 
 
-class Haique27OnnxPolicy(nn.Module):
+class QuadrotorOnnxPolicy(nn.Module):
     """Wraps an RSL-RL ONNX-ready actor with deterministic FLU CTBR action scaling."""
 
     def __init__(
@@ -300,7 +300,7 @@ def export_checkpoint_to_onnx(
         checkpoint_path,
         activation=activation,
     )
-    export_model = Haique27OnnxPolicy(
+    export_model = QuadrotorOnnxPolicy(
         actor_module=onnx_actor,
         max_rate=max_rate,
         thrust_mapping=thrust_mapping,
@@ -353,7 +353,7 @@ def export_checkpoint_to_onnx(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export a trained Haique27 RSL-RL 5.5.1 checkpoint to a single-file ONNX opset 16 policy."
+        description="Export a trained Quadrotor RSL-RL 5.5.1 checkpoint to a single-file ONNX opset 16 policy."
     )
     parser.add_argument(
         "--checkpoint",
