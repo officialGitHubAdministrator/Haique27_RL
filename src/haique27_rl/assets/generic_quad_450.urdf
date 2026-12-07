@@ -1,0 +1,118 @@
+<?xml version="1.0"?>
+<!--
+  Generic 450 mm class quadrotor (F450-like).
+
+  The airframe is a single rigid body.  A massless-ish virtual root link plus a
+  fixed joint is added so that the USD importer produces an Articulation with a
+  free base (fix_base=False).  Do NOT merge fixed joints, otherwise the joint
+  disappears and PhysX cannot build the articulation.
+
+    total mass        : 1.2 kg
+    wheelbase         : 450 mm (motor-to-motor diagonal)
+    arm length        : 225 mm (centre to motor)
+    motor position    : (+-0.159, +-0.159, 0) m
+    body              : 200 x 200 x 60 mm
+    prop diameter     : 254 mm (10 inch), radius 127 mm
+    inertia (diag)    : 0.021, 0.021, 0.041 kg m^2
+-->
+<robot name="generic_quad_450">
+
+  <link name="base">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.001"/>
+      <inertia ixx="1e-6" ixy="0.0" ixz="0.0"
+               iyy="1e-6" iyz="0.0"
+               izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.199"/>
+      <inertia ixx="0.021" ixy="0.0" ixz="0.0"
+               iyy="0.021" iyz="0.0"
+               izz="0.041"/>
+    </inertial>
+
+    <!-- central body -->
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.20 0.20 0.06"/></geometry>
+    </collision>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.20 0.20 0.06"/></geometry>
+      <material name="body_grey"><color rgba="0.25 0.27 0.30 1.0"/></material>
+    </visual>
+
+    <!-- four arms -->
+    <collision>
+      <origin xyz="0.1125 0.1125 0" rpy="0 0 0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+    </collision>
+    <collision>
+      <origin xyz="0.1125 -0.1125 0" rpy="0 0 -0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.1125 0.1125 0" rpy="0 0 -0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+    </collision>
+    <collision>
+      <origin xyz="-0.1125 -0.1125 0" rpy="0 0 0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+    </collision>
+
+    <visual>
+      <origin xyz="0.1125 0.1125 0" rpy="0 0 0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+      <material name="arm_black"><color rgba="0.08 0.08 0.08 1.0"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.1125 -0.1125 0" rpy="0 0 -0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+      <material name="arm_black"><color rgba="0.08 0.08 0.08 1.0"/></material>
+    </visual>
+    <visual>
+      <origin xyz="-0.1125 0.1125 0" rpy="0 0 -0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+      <material name="arm_black"><color rgba="0.08 0.08 0.08 1.0"/></material>
+    </visual>
+    <visual>
+      <origin xyz="-0.1125 -0.1125 0" rpy="0 0 0.7854"/>
+      <geometry><box size="0.22 0.03 0.02"/></geometry>
+      <material name="arm_black"><color rgba="0.08 0.08 0.08 1.0"/></material>
+    </visual>
+
+    <!-- four rotor discs (visual only) -->
+    <visual>
+      <origin xyz="0.159 0.159 0.03" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.127" length="0.006"/></geometry>
+      <material name="prop_blue"><color rgba="0.15 0.45 0.95 0.8"/></material>
+    </visual>
+    <visual>
+      <origin xyz="0.159 -0.159 0.03" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.127" length="0.006"/></geometry>
+      <material name="prop_blue"><color rgba="0.15 0.45 0.95 0.8"/></material>
+    </visual>
+    <visual>
+      <origin xyz="-0.159 0.159 0.03" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.127" length="0.006"/></geometry>
+      <material name="prop_blue"><color rgba="0.15 0.45 0.95 0.8"/></material>
+    </visual>
+    <visual>
+      <origin xyz="-0.159 -0.159 0.03" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.127" length="0.006"/></geometry>
+      <material name="prop_blue"><color rgba="0.15 0.45 0.95 0.8"/></material>
+    </visual>
+  </link>
+
+  <joint name="base_joint" type="fixed">
+    <parent link="base"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+</robot>
