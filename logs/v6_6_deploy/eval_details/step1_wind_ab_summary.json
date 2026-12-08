@@ -1,0 +1,140 @@
+{
+  "A1_full_zero_mean_OU_1env": {
+    "label": "A1_full_zero_mean_OU_1env",
+    "num_envs": 1,
+    "steps": 1500,
+    "duration_s": 30.0,
+    "crashed_count": 0,
+    "wind_sigma_range": [
+      0.3,
+      1.5
+    ],
+    "sampled_wind_sigma_0": 0.9576109647750854,
+    "steady_3_30s_roll_std_deg": 6.242757320404053,
+    "steady_3_30s_pitch_std_deg": 6.054773330688477,
+    "steady_3_30s_mean_abs_rp_deg": 6.935554027557373,
+    "steady_3_30s_max_abs_rp_deg": 19.486759185791016,
+    "steady_3_30s_mean_tilt_deg": 7.675888538360596,
+    "steady_3_30s_max_tilt_deg": 21.984994888305664,
+    "steady_3_30s_mean_xy_err_m": 0.05747383460402489,
+    "steady_3_30s_mean_z_err_m": 0.03170068934559822,
+    "steady_3_30s_mean_wind_xy_N": 1.1217843294143677,
+    "steady_3_30s_max_wind_xy_N": 2.9896492958068848,
+    "steady_3_30s_mean_delta_rate_rad_s": 0.11336909847782442
+  },
+  "B1_full_no_wind_1env": {
+    "label": "B1_full_no_wind_1env",
+    "num_envs": 1,
+    "steps": 1500,
+    "duration_s": 30.0,
+    "crashed_count": 0,
+    "wind_sigma_range": [
+      0.0,
+      0.0
+    ],
+    "sampled_wind_sigma_0": 0.0,
+    "steady_3_30s_roll_std_deg": 1.4502373933792114,
+    "steady_3_30s_pitch_std_deg": 2.0944204330444336,
+    "steady_3_30s_mean_abs_rp_deg": 2.0625979900360107,
+    "steady_3_30s_max_abs_rp_deg": 5.923173904418945,
+    "steady_3_30s_mean_tilt_deg": 2.298919677734375,
+    "steady_3_30s_max_tilt_deg": 5.923797607421875,
+    "steady_3_30s_mean_xy_err_m": 0.03034995123744011,
+    "steady_3_30s_mean_z_err_m": 0.024103114381432533,
+    "steady_3_30s_mean_wind_xy_N": 0.0,
+    "steady_3_30s_max_wind_xy_N": 0.0,
+    "steady_3_30s_mean_delta_rate_rad_s": 0.06721645079760089
+  },
+  "C1_full_breeze_0p3N_1env": {
+    "label": "C1_full_breeze_0p3N_1env",
+    "num_envs": 1,
+    "steps": 1500,
+    "duration_s": 30.0,
+    "crashed_count": 0,
+    "wind_sigma_range": [
+      0.3,
+      0.3
+    ],
+    "sampled_wind_sigma_0": 0.30000001192092896,
+    "steady_3_30s_roll_std_deg": 2.305651903152466,
+    "steady_3_30s_pitch_std_deg": 2.1834378242492676,
+    "steady_3_30s_mean_abs_rp_deg": 2.643886089324951,
+    "steady_3_30s_max_abs_rp_deg": 7.4793195724487305,
+    "steady_3_30s_mean_tilt_deg": 2.9369101524353027,
+    "steady_3_30s_max_tilt_deg": 7.495604038238525,
+    "steady_3_30s_mean_xy_err_m": 0.056679438799619675,
+    "steady_3_30s_mean_z_err_m": 0.02029608003795147,
+    "steady_3_30s_mean_wind_xy_N": 0.42305687069892883,
+    "steady_3_30s_max_wind_xy_N": 1.0087940692901611,
+    "steady_3_30s_mean_delta_rate_rad_s": 0.06829361627395782
+  },
+  "A64_full_zero_mean_OU_64env": {
+    "label": "A64_full_zero_mean_OU_64env",
+    "num_envs": 64,
+    "steps": 1500,
+    "duration_s": 30.0,
+    "crashed_count": 0,
+    "wind_sigma_range": [
+      0.3,
+      1.5
+    ],
+    "sampled_wind_sigma_0": 0.873544454574585,
+    "steady_3_30s_roll_std_deg": 5.324528217315674,
+    "steady_3_30s_pitch_std_deg": 5.646110534667969,
+    "steady_3_30s_mean_abs_rp_deg": 6.554971694946289,
+    "steady_3_30s_max_abs_rp_deg": 44.14200210571289,
+    "steady_3_30s_mean_tilt_deg": 7.291081428527832,
+    "steady_3_30s_max_tilt_deg": 46.63279342651367,
+    "steady_3_30s_mean_xy_err_m": 0.07063020765781403,
+    "steady_3_30s_mean_z_err_m": 0.0238024964928627,
+    "steady_3_30s_mean_wind_xy_N": 1.1404058933258057,
+    "steady_3_30s_max_wind_xy_N": 5.7590227127075195,
+    "steady_3_30s_mean_delta_rate_rad_s": 0.09362590857126095
+  },
+  "B64_full_no_wind_64env": {
+    "label": "B64_full_no_wind_64env",
+    "num_envs": 64,
+    "steps": 1500,
+    "duration_s": 30.0,
+    "crashed_count": 0,
+    "wind_sigma_range": [
+      0.0,
+      0.0
+    ],
+    "sampled_wind_sigma_0": 0.0,
+    "steady_3_30s_roll_std_deg": 1.5673316717147827,
+    "steady_3_30s_pitch_std_deg": 1.8651772737503052,
+    "steady_3_30s_mean_abs_rp_deg": 1.9579942226409912,
+    "steady_3_30s_max_abs_rp_deg": 15.500901222229004,
+    "steady_3_30s_mean_tilt_deg": 2.1742866039276123,
+    "steady_3_30s_max_tilt_deg": 16.343616485595703,
+    "steady_3_30s_mean_xy_err_m": 0.03990167751908302,
+    "steady_3_30s_mean_z_err_m": 0.020334871485829353,
+    "steady_3_30s_mean_wind_xy_N": 0.0,
+    "steady_3_30s_max_wind_xy_N": 0.0,
+    "steady_3_30s_mean_delta_rate_rad_s": 0.0771369596598325
+  },
+  "C64_full_breeze_0p3N_64env": {
+    "label": "C64_full_breeze_0p3N_64env",
+    "num_envs": 64,
+    "steps": 1500,
+    "duration_s": 30.0,
+    "crashed_count": 0,
+    "wind_sigma_range": [
+      0.3,
+      0.3
+    ],
+    "sampled_wind_sigma_0": 0.30000001192092896,
+    "steady_3_30s_roll_std_deg": 2.366093873977661,
+    "steady_3_30s_pitch_std_deg": 2.5980515480041504,
+    "steady_3_30s_mean_abs_rp_deg": 2.8942856788635254,
+    "steady_3_30s_max_abs_rp_deg": 12.363103866577148,
+    "steady_3_30s_mean_tilt_deg": 3.2149226665496826,
+    "steady_3_30s_max_tilt_deg": 12.611937522888184,
+    "steady_3_30s_mean_xy_err_m": 0.04408028721809387,
+    "steady_3_30s_mean_z_err_m": 0.021712372079491615,
+    "steady_3_30s_mean_wind_xy_N": 0.38962310552597046,
+    "steady_3_30s_max_wind_xy_N": 1.441946029663086,
+    "steady_3_30s_mean_delta_rate_rad_s": 0.07759394887420866
+  }
+}

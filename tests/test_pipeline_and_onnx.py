@@ -23,7 +23,8 @@ for _p in (SRC_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(_p))
 
 FORBIDDEN_HOME = "/".join(["", "home", "wang"])
-OBS_DIM = 72
+OBS_DIM = 54
+CRITIC_DIM = 75
 ACTION_DIM = 4
 
 
@@ -53,7 +54,7 @@ def _build_synthetic_rsl_rl_ckpt(ckpt_path: Path, hidden_dims: list[int] | None 
         def __init__(self) -> None:
             self.num_envs = 2
             self.num_obs = OBS_DIM
-            self.num_privileged_obs = 96
+            self.num_privileged_obs = CRITIC_DIM
             self.num_actions = ACTION_DIM
             self.max_episode_length = 10
             self.episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long)
@@ -62,7 +63,7 @@ def _build_synthetic_rsl_rl_ckpt(ckpt_path: Path, hidden_dims: list[int] | None 
             self.obs_cache = TensorDict(
                 {
                     "policy": torch.randn(self.num_envs, OBS_DIM, dtype=torch.float32),
-                    "critic": torch.randn(self.num_envs, 96, dtype=torch.float32),
+                    "critic": torch.randn(self.num_envs, CRITIC_DIM, dtype=torch.float32),
                 },
                 batch_size=[self.num_envs],
             )
@@ -174,7 +175,7 @@ def test_export_onnx_single_file_opset16_and_parity(tmp_path: Path) -> None:
         assert ort_out.shape == (obs_np.shape[0], ACTION_DIM)
         assert np.all(np.isfinite(ort_out))
         assert np.max(np.abs(ort_out - pt_out)) < tol
-        # Physical CTBR bounds: rates in [-3, 3], thrust in [0, 1]
+        # Physical CTBR bounds: rates in [-3.0, 3.0], thrust in [0, 1]
         assert np.all(np.abs(ort_out[:, :3]) <= 3.0 + 1e-5)
         assert np.all((ort_out[:, 3] >= -1e-6) & (ort_out[:, 3] <= 1.0 + 1e-6))
 
@@ -305,16 +306,16 @@ def test_ctbr_smoothness_accumulator_and_reset_masking() -> None:
     # Mark env1 done after step 0 so step 1 delta only counts env0
     acc.update(c0, done_after_step=torch.tensor([False, True]))
     # Step 1: env0 changes by [0.3, 0.6, 0.0] rad/s and +0.03 thrust; env1 jumps massively after reset (ignored in delta)
-    c1 = torch.tensor([[0.3, 0.6, 0.0, 0.15], [-2.95, 0.0, 0.0, 0.90]], dtype=torch.float32)
+    c1 = torch.tensor([[0.3, 0.6, 0.0, 0.15], [-2.94, 0.0, 0.0, 0.90]], dtype=torch.float32)
     acc.update(c1, done_after_step=torch.tensor([False, False]))
 
     s = acc.summarize()
     # Only env0's step 0->1 delta counted: mean(|0.3|, |0.6|, |0.0|) = 0.3 rad/s, |0.15 - 0.12| = 0.03
     assert s["mean_action_delta_rate_rad_s"] == pytest.approx(0.3, abs=1e-6)
     assert s["mean_action_delta_thrust"] == pytest.approx(0.03, abs=1e-6)
-    # 2 of 4 env-steps hit >= 0.98 * 3.0 = 2.94 rad/s (env1 at step 0 = 3.0, step 1 = 2.95)
+    # 2 of 4 env-steps hit >= 0.98 * 3.0 = 2.94 rad/s (env1 at step 0 = 3.0, step 1 = 2.94)
     assert s["rail_saturation_frac"] == pytest.approx(0.5, abs=1e-6)
-    expected_rms = float(np.sqrt((0.0 + 9.0 + 0.09 + 0.36 + 2.95**2) / (3.0 * 4.0)))
+    expected_rms = float(np.sqrt((0.0 + 9.0 + 0.09 + 0.36 + 2.94**2) / (3.0 * 4.0)))
     assert s["rms_rate_cmd_rad_s"] == pytest.approx(expected_rms, abs=1e-5)
 
 

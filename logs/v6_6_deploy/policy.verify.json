@@ -1,0 +1,16 @@
+{
+  "checkpoint": "logs/v6_6_deploy/model_final.pt",
+  "source_checkpoint": "logs/v6_6_clean/s3_full_2800/model_2797.pt",
+  "onnx_path": "logs/v6_6_deploy/policy.onnx",
+  "onnx_size_bytes": 457149,
+  "onnx_size_kb": 446.43,
+  "obs_dim": 54,
+  "action_dim": 4,
+  "opset": 16,
+  "verify_samples": 256,
+  "max_abs_diff": 6.258487701416016e-06,
+  "mean_abs_diff": 3.610499277328927e-07,
+  "parity_passed": true,
+  "cpu_1thread_latency_ms": 0.0187,
+  "realtime_50hz_budget_pct": 0.0935
+}

@@ -24,6 +24,7 @@ class AerodynamicsCfg:
     enable_wind: bool = False
     wind_theta: float = 0.5  # s^-1
     wind_sigma: float = 1.5  # N
+    wind_z_scale: float = 1.0  # anisotropic vertical wind multiplier relative to XY wind
     wind_mean: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
@@ -45,6 +46,10 @@ class AerodynamicsModel:
     ) -> None:
         if num_envs <= 0:
             raise ValueError(f"num_envs must be positive, got {num_envs}.")
+        if float(cfg.wind_z_scale) < 0.0:
+            raise ValueError(f"wind_z_scale must be >= 0, got {cfg.wind_z_scale}.")
+        if float(cfg.wind_theta) < 0.0:
+            raise ValueError(f"wind_theta must be >= 0, got {cfg.wind_theta}.")
         self.cfg = cfg
         self.num_envs = num_envs
         self.device = torch.device(device)
@@ -54,12 +59,46 @@ class AerodynamicsModel:
         self._c2 = _to_vec3(cfg.drag_quadratic, self.device, self.dtype)
         self._drag_scale = torch.ones((num_envs, 1), device=self.device, dtype=self.dtype)
 
-        self._wind_mean = torch.tensor(cfg.wind_mean, device=self.device, dtype=self.dtype)
-        self._wind_sigma = torch.full((num_envs, 1), cfg.wind_sigma, device=self.device, dtype=self.dtype)
+        self._wind_mean = (
+            torch.tensor(cfg.wind_mean, device=self.device, dtype=self.dtype)
+            .view(1, 3)
+            .expand(num_envs, 3)
+            .clone()
+        )
+        self._wind_sigma = torch.full((num_envs, 1), float(cfg.wind_sigma), device=self.device, dtype=self.dtype)
+        self._cached_wind_theta = float(cfg.wind_theta)
+        self._wind_theta = torch.full((num_envs, 1), self._cached_wind_theta, device=self.device, dtype=self.dtype)
+        self._cached_wind_z_scale = float(cfg.wind_z_scale)
+        self._wind_axis_scale = torch.tensor([1.0, 1.0, self._cached_wind_z_scale], device=self.device, dtype=self.dtype)
         self._wind_force_w = torch.zeros((num_envs, 3), device=self.device, dtype=self.dtype)
 
+    def _sync_wind_axis_scale(self) -> torch.Tensor:
+        z_s = float(self.cfg.wind_z_scale)
+        if z_s < 0.0:
+            raise ValueError(f"wind_z_scale must be >= 0, got {z_s}.")
+        if z_s != self._cached_wind_z_scale:
+            self._cached_wind_z_scale = z_s
+            self._wind_axis_scale = torch.tensor([1.0, 1.0, z_s], device=self.device, dtype=self.dtype)
+        return self._wind_axis_scale
+
+    def _sync_wind_theta(self) -> torch.Tensor:
+        th = float(self.cfg.wind_theta)
+        if th < 0.0:
+            raise ValueError(f"wind_theta must be >= 0, got {th}.")
+        if th != self._cached_wind_theta:
+            self._cached_wind_theta = th
+            self._wind_theta.fill_(th)
+        return self._wind_theta
+
+    def _slice_wind_mean(self, env_ids: torch.Tensor | None) -> torch.Tensor:
+        if self._wind_mean.ndim == 1:
+            return self._wind_mean.unsqueeze(0)
+        if env_ids is None:
+            return self._wind_mean
+        return self._wind_mean[env_ids]
+
     def reset(self, env_ids: torch.Tensor | None = None, sample_stationary: bool = True) -> None:
-        """Reset OU wind state (either stationary sample or zero/mean)."""
+        """Reset OU wind state (either stationary sample around wind_mean or wind_mean)."""
         if not self.cfg.enable_wind:
             if env_ids is None:
                 self._wind_force_w.zero_()
@@ -67,26 +106,30 @@ class AerodynamicsModel:
                 self._wind_force_w[env_ids] = 0.0
             return
 
+        axis_scale = self._sync_wind_axis_scale()
+        mean_slice = self._slice_wind_mean(env_ids)
         if env_ids is None:
             if sample_stationary:
                 noise = torch.randn_like(self._wind_force_w)
-                self._wind_force_w.copy_(self._wind_mean + self._wind_sigma * noise)
+                self._wind_force_w.copy_(mean_slice + self._wind_sigma * axis_scale * noise)
             else:
-                self._wind_force_w.copy_(self._wind_mean.unsqueeze(0).expand(self.num_envs, 3))
+                self._wind_force_w.copy_(mean_slice.expand(self.num_envs, 3))
         else:
             if sample_stationary:
                 noise = torch.randn((len(env_ids), 3), device=self.device, dtype=self.dtype)
-                self._wind_force_w[env_ids] = self._wind_mean + self._wind_sigma[env_ids] * noise
+                self._wind_force_w[env_ids] = mean_slice + self._wind_sigma[env_ids] * axis_scale * noise
             else:
-                self._wind_force_w[env_ids] = self._wind_mean
+                self._wind_force_w[env_ids] = mean_slice
 
     def set_domain_params(
         self,
         env_ids: torch.Tensor | None = None,
         drag_scale: torch.Tensor | None = None,
         wind_sigma: torch.Tensor | None = None,
+        wind_mean: torch.Tensor | None = None,
+        wind_theta: torch.Tensor | None = None,
     ) -> None:
-        """Update per-environment aerodynamic drag multiplier and/or wind std dev (N)."""
+        """Update per-environment aerodynamic drag multiplier, wind mean (N), gust std dev (N), and OU theta (1/tau)."""
         if drag_scale is not None:
             ds = self._format_scale(drag_scale)
             if env_ids is None:
@@ -99,6 +142,22 @@ class AerodynamicsModel:
                 self._wind_sigma.copy_(ws)
             else:
                 self._wind_sigma[env_ids] = ws
+        if wind_mean is not None:
+            wm = wind_mean.to(device=self.device, dtype=self.dtype)
+            if wm.ndim == 1:
+                wm = wm.view(1, 3)
+            if self._wind_mean.ndim == 1:
+                self._wind_mean = self._wind_mean.view(1, 3).expand(self.num_envs, 3).clone()
+            if env_ids is None:
+                self._wind_mean.copy_(wm.expand(self.num_envs, 3))
+            else:
+                self._wind_mean[env_ids] = wm
+        if wind_theta is not None:
+            wt = torch.clamp(self._format_scale(wind_theta), min=0.0)
+            if env_ids is None:
+                self._wind_theta.copy_(wt.expand(self.num_envs, 1))
+            else:
+                self._wind_theta[env_ids] = wt
 
     def _format_scale(self, param: torch.Tensor) -> torch.Tensor:
         p = param.to(device=self.device, dtype=self.dtype)
@@ -140,11 +199,13 @@ class AerodynamicsModel:
             return self._wind_force_w
 
         sigma = self._wind_sigma if wind_sigma is None else self._format_scale(wind_sigma)
-        phi = math.exp(-self.cfg.wind_theta * dt)
-        noise_std = math.sqrt(max(1.0 - phi * phi, 0.0))
+        theta = self._sync_wind_theta()
+        axis_scale = self._sync_wind_axis_scale()
+        phi = torch.exp(-theta * dt)
+        noise_std = torch.sqrt(torch.clamp(1.0 - phi * phi, min=0.0))
         eps = torch.randn_like(self._wind_force_w)
         self._wind_force_w = (
-            self._wind_mean + phi * (self._wind_force_w - self._wind_mean) + sigma * noise_std * eps
+            self._wind_mean + phi * (self._wind_force_w - self._wind_mean) + sigma * noise_std * axis_scale * eps
         )
         return self._wind_force_w
 

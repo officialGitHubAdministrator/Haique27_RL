@@ -32,7 +32,7 @@ import yaml
 
 from export_onnx import load_rsl_rl_actor_from_checkpoint
 from haique27_rl.dynamics import action_to_ctbr, ctbr_to_raw_action
-from haique27_rl.utils.math_utils import wrap_angle_pi, yaw_from_quat_xyzw
+from haique27_rl.utils.math_utils import euler_xyz_from_quat_xyzw, wrap_angle_pi, yaw_from_quat_xyzw
 from train import _resolve_repo_path, apply_yaml_to_env_cfg, load_yaml_config
 
 
@@ -196,161 +196,227 @@ def evaluate_scenario(
     onnx_session: Any | None = None,
     realtime: bool = False,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-    """Run one deterministic scenario ('static' or 'moving') and return (metrics, traj_env0)."""
+    """Run one deterministic scenario ('static', 'moving', or 'hover_10s') and return (metrics, traj_env0)."""
     set_deterministic_seed(seed)
+    is_hover_10s = scenario_name == "hover_10s"
+    orig_task_mode = getattr(env.cfg, "task_mode", None) if hasattr(env, "cfg") else None
+    orig_wp_xy = getattr(env.cfg, "wp_xy_radius", None) if hasattr(env, "cfg") else None
     if hasattr(env, "cfg") and hasattr(env.cfg, "task_mode"):
-        env.cfg.task_mode = scenario_name
+        env.cfg.task_mode = "static" if is_hover_10s else scenario_name
+    if is_hover_10s and hasattr(env, "cfg") and orig_wp_xy is not None:
+        env.cfg.wp_xy_radius = 0.0
 
-    obs, _ = env.reset(seed=seed)
-    drone = _get_drone(env)
-    device = env.device
-    num_envs = int(env.num_envs)
-    dt_policy = float(getattr(env, "step_dt", 0.02))
-    max_rate = float(getattr(env.cfg, "max_rate", 3.0))
-    thrust_mapping = str(getattr(env.cfg, "thrust_mapping", "cubic"))
+    try:
+        obs, _ = env.reset(seed=seed)
+        drone = _get_drone(env)
+        device = env.device
+        num_envs = int(env.num_envs)
+        dt_policy = float(getattr(env, "step_dt", 0.02))
+        max_rate = float(getattr(env.cfg, "max_rate", 3.0))
+        thrust_mapping = str(getattr(env.cfg, "thrust_mapping", "cubic"))
 
-    in_name = onnx_session.get_inputs()[0].name if onnx_session is not None else None
+        hover_pos_w = None
+        hover_yaw = None
+        if is_hover_10s and hasattr(env, "set_target_poses"):
+            hover_pos_w = torch.tensor([[0.0, 0.0, 1.5]], device=device, dtype=torch.float32).expand(num_envs, 3) + env.scene.env_origins
+            hover_yaw = torch.zeros(num_envs, device=device, dtype=torch.float32)
+            env.set_target_poses(pos_w=hover_pos_w, yaw=hover_yaw)
+            if hasattr(env, "compute_observations"):
+                obs = env.compute_observations()
 
-    sq_pos_err_sum = 0.0
-    abs_pos_err_sum = 0.0
-    sq_yaw_err_sum = 0.0
-    abs_yaw_err_sum = 0.0
-    sample_count = 0
+        in_name = onnx_session.get_inputs()[0].name if onnx_session is not None else None
 
-    completed_timeouts = 0
-    completed_crashes = 0
-    crash_breakdown = {"ground_contact": 0, "flip": 0, "arena_exit": 0, "other": 0}
-    ever_done = torch.zeros(num_envs, dtype=torch.bool, device=device)
-    smoothness = CTBRSmoothnessAccumulator(num_envs=num_envs, max_rate=max_rate, device=device)
+        sq_pos_err_sum = 0.0
+        abs_pos_err_sum = 0.0
+        sq_yaw_err_sum = 0.0
+        abs_yaw_err_sum = 0.0
+        sample_count = 0
 
-    traj_t: list[float] = []
-    traj_pos: list[np.ndarray] = []
-    traj_tgt: list[np.ndarray] = []
-    traj_yaw_deg: list[float] = []
-    traj_tgt_yaw_deg: list[float] = []
-    traj_pos_err: list[float] = []
-    traj_yaw_err_deg: list[float] = []
-    traj_ctbr: list[np.ndarray] = []
+        completed_timeouts = 0
+        completed_crashes = 0
+        crash_breakdown = {"ground_contact": 0, "flip": 0, "arena_exit": 0, "other": 0}
+        ever_done = torch.zeros(num_envs, dtype=torch.bool, device=device)
+        smoothness = CTBRSmoothnessAccumulator(num_envs=num_envs, max_rate=max_rate, device=device)
+        raw_smoothness = CTBRSmoothnessAccumulator(num_envs=num_envs, max_rate=max_rate, device=device)
+        hover_steady_start = min(250, max(0, steps // 2))
+        hover_steady_smooth = (
+            CTBRSmoothnessAccumulator(num_envs=num_envs, max_rate=max_rate, device=device)
+            if is_hover_10s
+            else None
+        )
+        steady_rolls_deg: list[torch.Tensor] = []
+        steady_pitches_deg: list[torch.Tensor] = []
+        steady_xy_errs: list[torch.Tensor] = []
+        steady_yaws_deg: list[torch.Tensor] = []
 
-    last_pos_err_mean = 0.0
+        traj_t: list[float] = []
+        traj_pos: list[np.ndarray] = []
+        traj_tgt: list[np.ndarray] = []
+        traj_yaw_deg: list[float] = []
+        traj_tgt_yaw_deg: list[float] = []
+        traj_pos_err: list[float] = []
+        traj_yaw_err_deg: list[float] = []
+        traj_ctbr: list[np.ndarray] = []
 
-    for step_idx in range(steps):
-        step_t0 = time.perf_counter()
-        obs_pol = obs["policy"]
-        if onnx_session is not None:
-            obs_np = obs_pol.detach().cpu().numpy().astype(np.float32)
-            ctbr_np = np.asarray(onnx_session.run(None, {in_name: obs_np})[0], dtype=np.float32)
-            ctbr_t = torch.from_numpy(ctbr_np).to(device=device, dtype=torch.float32)
-            raw_act = ctbr_to_raw_action(ctbr_t, max_rate=max_rate, thrust_mapping=thrust_mapping)
-        else:
-            assert actor_pt is not None
-            with torch.no_grad():
-                raw_act = actor_pt(obs_pol)
-            ctbr_t = action_to_ctbr(raw_act, max_rate=max_rate, thrust_mapping=thrust_mapping)
+        last_pos_err_mean = 0.0
 
-        # Record pre-step state (cloned so DirectRLEnv auto-reset inside step() cannot overwrite it)
-        pos_local_all = (drone.data.root_link_pos_w.torch - env.scene.env_origins).clone()
-        quat_all = drone.data.root_link_quat_w.torch.clone()
-        lin_vel_w_all = drone.data.root_link_lin_vel_w.torch.clone()
-        ang_vel_b_all = drone.data.root_link_ang_vel_b.torch.clone()
-        yaw_all = yaw_from_quat_xyzw(quat_all)
+        for step_idx in range(steps):
+            step_t0 = time.perf_counter()
+            if is_hover_10s and hover_pos_w is not None and hover_yaw is not None:
+                env.set_target_poses(pos_w=hover_pos_w, yaw=hover_yaw)
 
-        tgt_pos_w = getattr(env, "target_pos_w", env.scene.env_origins)
-        tgt_pos_local_all = tgt_pos_w - env.scene.env_origins
-        tgt_yaw_all = getattr(env, "target_yaw", torch.zeros(num_envs, device=device))
+            obs_pol = obs["policy"]
+            if onnx_session is not None:
+                obs_np = obs_pol.detach().cpu().numpy().astype(np.float32)
+                ctbr_np = np.asarray(onnx_session.run(None, {in_name: obs_np})[0], dtype=np.float32)
+                ctbr_t = torch.from_numpy(ctbr_np).to(device=device, dtype=torch.float32)
+                raw_act = ctbr_to_raw_action(ctbr_t, max_rate=max_rate, thrust_mapping=thrust_mapping)
+            else:
+                assert actor_pt is not None
+                with torch.no_grad():
+                    raw_act = actor_pt(obs_pol)
+                ctbr_t = action_to_ctbr(raw_act, max_rate=max_rate, thrust_mapping=thrust_mapping)
 
-        pos_err_vec = tgt_pos_local_all - pos_local_all
-        pos_err_norm = torch.linalg.norm(pos_err_vec, dim=-1)
-        yaw_err_rad = wrap_angle_pi(tgt_yaw_all - yaw_all)
-        yaw_err_deg = torch.rad2deg(torch.abs(yaw_err_rad))
+            # Record pre-step state (cloned so DirectRLEnv auto-reset inside step() cannot overwrite it)
+            pos_local_all = (drone.data.root_link_pos_w.torch - env.scene.env_origins).clone()
+            quat_all = drone.data.root_link_quat_w.torch.clone()
+            lin_vel_w_all = drone.data.root_link_lin_vel_w.torch.clone()
+            ang_vel_b_all = drone.data.root_link_ang_vel_b.torch.clone()
+            yaw_all = yaw_from_quat_xyzw(quat_all)
 
-        sq_pos_err_sum += float(torch.sum(pos_err_norm * pos_err_norm).item())
-        abs_pos_err_sum += float(torch.sum(pos_err_norm).item())
-        sq_yaw_err_sum += float(torch.sum(yaw_err_deg * yaw_err_deg).item())
-        abs_yaw_err_sum += float(torch.sum(yaw_err_deg).item())
-        sample_count += num_envs
-        last_pos_err_mean = float(torch.mean(pos_err_norm).item())
+            tgt_pos_w = getattr(env, "target_pos_w", env.scene.env_origins)
+            tgt_pos_local_all = tgt_pos_w - env.scene.env_origins
+            tgt_yaw_all = getattr(env, "target_yaw", torch.zeros(num_envs, device=device))
 
-        traj_t.append(step_idx * dt_policy)
-        traj_pos.append(pos_local_all[0].detach().cpu().numpy().copy())
-        traj_tgt.append(tgt_pos_local_all[0].detach().cpu().numpy().copy())
-        traj_yaw_deg.append(float(math.degrees(yaw_all[0].item())))
-        traj_tgt_yaw_deg.append(float(math.degrees(tgt_yaw_all[0].item())))
-        traj_pos_err.append(float(pos_err_norm[0].item()))
-        traj_yaw_err_deg.append(float(yaw_err_deg[0].item()))
-        traj_ctbr.append(ctbr_t[0].detach().cpu().numpy().copy())
+            pos_err_vec = tgt_pos_local_all - pos_local_all
+            pos_err_norm = torch.linalg.norm(pos_err_vec, dim=-1)
+            yaw_err_rad = wrap_angle_pi(tgt_yaw_all - yaw_all)
+            yaw_err_deg = torch.rad2deg(torch.abs(yaw_err_rad))
 
-        obs, _rew, terminated, truncated, extras = env.step(raw_act)
-        if realtime:
-            sleep_s = dt_policy - (time.perf_counter() - step_t0)
-            if sleep_s > 0.0:
-                time.sleep(sleep_s)
+            sq_pos_err_sum += float(torch.sum(pos_err_norm * pos_err_norm).item())
+            abs_pos_err_sum += float(torch.sum(pos_err_norm).item())
+            sq_yaw_err_sum += float(torch.sum(yaw_err_deg * yaw_err_deg).item())
+            abs_yaw_err_sum += float(torch.sum(yaw_err_deg).item())
+            sample_count += num_envs
+            last_pos_err_mean = float(torch.mean(pos_err_norm).item())
 
-        term_b = terminated.to(dtype=torch.bool).reshape(-1)
-        trunc_b = truncated.to(dtype=torch.bool).reshape(-1)
-        # If an env crashed, count as crash; otherwise if truncated, count as timeout/survival
-        crashed_now = term_b
-        timed_out_now = trunc_b & (~term_b)
-        smoothness.update(ctbr_t, done_after_step=(crashed_now | timed_out_now))
+            if is_hover_10s and step_idx >= hover_steady_start:
+                r_rad, p_rad, _ = euler_xyz_from_quat_xyzw(quat_all)
+                steady_rolls_deg.append(torch.rad2deg(r_rad).detach().cpu())
+                steady_pitches_deg.append(torch.rad2deg(p_rad).detach().cpu())
+                steady_xy_errs.append(torch.linalg.norm(pos_err_vec[:, :2], dim=-1).detach().cpu())
+                steady_yaws_deg.append(yaw_err_deg.detach().cpu())
 
-        if bool(torch.any(crashed_now).item()):
-            step_causes = _classify_crashes(
-                env=env,
-                term_mask=crashed_now,
-                pre_pos_local=pos_local_all,
-                pre_quat_xyzw=quat_all,
-                pre_lin_vel_w=lin_vel_w_all,
-                pre_ang_vel_b=ang_vel_b_all,
-                dt_policy=dt_policy,
-                extras=extras,
-            )
-            for k, v in step_causes.items():
-                crash_breakdown[k] += v
-            completed_crashes += int(torch.sum(crashed_now).item())
-        if bool(torch.any(timed_out_now).item()):
-            completed_timeouts += int(torch.sum(timed_out_now).item())
-        ever_done |= crashed_now | timed_out_now
+            traj_t.append(step_idx * dt_policy)
+            traj_pos.append(pos_local_all[0].detach().cpu().numpy().copy())
+            traj_tgt.append(tgt_pos_local_all[0].detach().cpu().numpy().copy())
+            traj_yaw_deg.append(float(math.degrees(yaw_all[0].item())))
+            traj_tgt_yaw_deg.append(float(math.degrees(tgt_yaw_all[0].item())))
+            traj_pos_err.append(float(pos_err_norm[0].item()))
+            traj_yaw_err_deg.append(float(yaw_err_deg[0].item()))
 
-    # Count any env that survived the entire rollout without terminating as a survival/timeout
-    survived_without_reset = int(torch.sum(~ever_done).item())
-    completed_timeouts += survived_without_reset
+            obs, _rew, terminated, truncated, extras = env.step(raw_act)
+            if realtime:
+                sleep_s = dt_policy - (time.perf_counter() - step_t0)
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
 
-    total_episodes = max(1, completed_timeouts + completed_crashes)
-    timeout_rate = float(completed_timeouts) / float(total_episodes)
-    crash_rate = float(completed_crashes) / float(total_episodes)
+            exec_attr = getattr(env, "_step_exec_ctbr", None)
+            ctbr_exec = exec_attr.detach().clone() if isinstance(exec_attr, torch.Tensor) else ctbr_t
+            traj_ctbr.append(ctbr_exec[0].detach().cpu().numpy().copy())
 
-    denom = max(1, sample_count)
-    smooth_metrics = smoothness.summarize()
-    metrics = {
-        "scenario": scenario_name,
-        "steps": int(steps),
-        "num_envs": num_envs,
-        "episodes_evaluated": int(total_episodes),
-        "pos_rmse_m": float(math.sqrt(sq_pos_err_sum / denom)),
-        "mean_pos_error_m": float(abs_pos_err_sum / denom),
-        "final_pos_error_m": float(last_pos_err_mean),
-        "yaw_rmse_deg": float(math.sqrt(sq_yaw_err_sum / denom)),
-        "mean_yaw_error_deg": float(abs_yaw_err_sum / denom),
-        "timeout_rate": timeout_rate,
-        "survival_rate": timeout_rate,
-        "crash_rate": crash_rate,
-        "crash_count": int(completed_crashes),
-        "timeout_count": int(completed_timeouts),
-        "crash_breakdown": crash_breakdown,
-        **smooth_metrics,
-    }
+            term_b = terminated.to(dtype=torch.bool).reshape(-1)
+            trunc_b = truncated.to(dtype=torch.bool).reshape(-1)
+            crashed_now = term_b
+            timed_out_now = trunc_b & (~term_b)
+            done_now = crashed_now | timed_out_now
+            smoothness.update(ctbr_exec, done_after_step=done_now)
+            raw_smoothness.update(ctbr_t, done_after_step=done_now)
+            if hover_steady_smooth is not None and step_idx >= hover_steady_start:
+                hover_steady_smooth.update(ctbr_exec, done_after_step=done_now)
 
-    traj = {
-        "t": np.asarray(traj_t, dtype=np.float32),
-        "pos": np.asarray(traj_pos, dtype=np.float32),
-        "target_pos": np.asarray(traj_tgt, dtype=np.float32),
-        "yaw_deg": np.asarray(traj_yaw_deg, dtype=np.float32),
-        "target_yaw_deg": np.asarray(traj_tgt_yaw_deg, dtype=np.float32),
-        "pos_err_m": np.asarray(traj_pos_err, dtype=np.float32),
-        "yaw_err_deg": np.asarray(traj_yaw_err_deg, dtype=np.float32),
-        "ctbr": np.asarray(traj_ctbr, dtype=np.float32),
-    }
-    return metrics, traj
+            if bool(torch.any(crashed_now).item()):
+                step_causes = _classify_crashes(
+                    env=env,
+                    term_mask=crashed_now,
+                    pre_pos_local=pos_local_all,
+                    pre_quat_xyzw=quat_all,
+                    pre_lin_vel_w=lin_vel_w_all,
+                    pre_ang_vel_b=ang_vel_b_all,
+                    dt_policy=dt_policy,
+                    extras=extras,
+                )
+                for k, v in step_causes.items():
+                    crash_breakdown[k] += v
+                completed_crashes += int(torch.sum(crashed_now).item())
+            if bool(torch.any(timed_out_now).item()):
+                completed_timeouts += int(torch.sum(timed_out_now).item())
+            ever_done |= done_now
+
+        survived_without_reset = int(torch.sum(~ever_done).item())
+        completed_timeouts += survived_without_reset
+
+        total_episodes = max(1, completed_timeouts + completed_crashes)
+        timeout_rate = float(completed_timeouts) / float(total_episodes)
+        crash_rate = float(completed_crashes) / float(total_episodes)
+
+        denom = max(1, sample_count)
+        smooth_metrics = smoothness.summarize()
+        raw_smooth_metrics = raw_smoothness.summarize()
+        metrics: dict[str, Any] = {
+            "scenario": scenario_name,
+            "steps": int(steps),
+            "num_envs": num_envs,
+            "episodes_evaluated": int(total_episodes),
+            "pos_rmse_m": float(math.sqrt(sq_pos_err_sum / denom)),
+            "mean_pos_error_m": float(abs_pos_err_sum / denom),
+            "final_pos_error_m": float(last_pos_err_mean),
+            "yaw_rmse_deg": float(math.sqrt(sq_yaw_err_sum / denom)),
+            "mean_yaw_error_deg": float(abs_yaw_err_sum / denom),
+            "timeout_rate": timeout_rate,
+            "survival_rate": timeout_rate,
+            "crash_rate": crash_rate,
+            "crash_count": int(completed_crashes),
+            "timeout_count": int(completed_timeouts),
+            "crash_breakdown": crash_breakdown,
+            "raw_mean_action_delta_rate_rad_s": raw_smooth_metrics["mean_action_delta_rate_rad_s"],
+            "raw_mean_action_delta_thrust": raw_smooth_metrics["mean_action_delta_thrust"],
+            **smooth_metrics,
+        }
+
+        if is_hover_10s and steady_rolls_deg:
+            roll_t = torch.stack(steady_rolls_deg, dim=0)
+            pitch_t = torch.stack(steady_pitches_deg, dim=0)
+            xy_t = torch.stack(steady_xy_errs, dim=0)
+            yaw_t = torch.stack(steady_yaws_deg, dim=0)
+            steady_sm = hover_steady_smooth.summarize() if hover_steady_smooth is not None else smooth_metrics
+            metrics["steady_window_s"] = [hover_steady_start * dt_policy, steps * dt_policy]
+            metrics["roll_std_deg"] = float(torch.std(roll_t, dim=0, unbiased=False).mean().item())
+            metrics["pitch_std_deg"] = float(torch.std(pitch_t, dim=0, unbiased=False).mean().item())
+            metrics["max_abs_rp_deg"] = float(torch.maximum(roll_t.abs(), pitch_t.abs()).max().item())
+            metrics["hover_mean_xy_err_m"] = float(xy_t.mean().item())
+            metrics["overall_500_mean_yaw_error_deg"] = metrics["mean_yaw_error_deg"]
+            metrics["mean_yaw_error_deg"] = float(yaw_t.mean().item())
+            metrics["mean_action_delta_rate_rad_s"] = steady_sm["mean_action_delta_rate_rad_s"]
+            metrics["rail_saturation_frac"] = steady_sm["rail_saturation_frac"]
+
+        traj = {
+            "t": np.asarray(traj_t, dtype=np.float32),
+            "pos": np.asarray(traj_pos, dtype=np.float32),
+            "target_pos": np.asarray(traj_tgt, dtype=np.float32),
+            "yaw_deg": np.asarray(traj_yaw_deg, dtype=np.float32),
+            "target_yaw_deg": np.asarray(traj_tgt_yaw_deg, dtype=np.float32),
+            "pos_err_m": np.asarray(traj_pos_err, dtype=np.float32),
+            "yaw_err_deg": np.asarray(traj_yaw_err_deg, dtype=np.float32),
+            "ctbr": np.asarray(traj_ctbr, dtype=np.float32),
+        }
+        return metrics, traj
+    finally:
+        if hasattr(env, "cfg"):
+            if orig_task_mode is not None:
+                env.cfg.task_mode = orig_task_mode
+            if is_hover_10s and orig_wp_xy is not None:
+                env.cfg.wp_xy_radius = orig_wp_xy
 
 
 def save_eval_trajectory_plots(
@@ -502,9 +568,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--task_mode",
         type=str,
-        choices=("both", "static", "moving", "hybrid"),
+        choices=("both", "static", "moving", "hover_10s", "hybrid"),
         default="both",
-        help="Evaluation task suite: 'both' runs static + moving (default: both).",
+        help="Evaluation task suite: 'both' runs static + moving + hover_10s (default: both).",
     )
     parser.add_argument(
         "--seed",
@@ -649,7 +715,7 @@ def main(argv: list[str] | None = None) -> int:
         if actor_pt is not None:
             actor_pt = actor_pt.to(device=env.device).eval()
 
-        scenarios = ["static", "moving"] if args.task_mode == "both" else [args.task_mode]
+        scenarios = ["static", "moving", "hover_10s"] if args.task_mode == "both" else [args.task_mode]
         steps_per_scenario = int(args.steps)
         if args.num_episodes is not None and args.num_episodes > 0:
             ep_steps = int(round(float(getattr(env_cfg, "episode_length_s", 12.0)) / float(getattr(env, "step_dt", 0.02))))
@@ -658,10 +724,11 @@ def main(argv: list[str] | None = None) -> int:
         scenario_metrics: dict[str, dict[str, Any]] = {}
         trajectories: dict[str, dict[str, np.ndarray]] = {}
         for idx, scen in enumerate(scenarios):
+            scen_steps = max(500, steps_per_scenario) if scen == "hover_10s" else steps_per_scenario
             m, tr = evaluate_scenario(
                 env=env,
                 scenario_name=scen,
-                steps=steps_per_scenario,
+                steps=scen_steps,
                 seed=int(args.seed) + idx * 1009,
                 actor_pt=actor_pt,
                 onnx_session=onnx_session,
@@ -679,6 +746,8 @@ def main(argv: list[str] | None = None) -> int:
         overall_yaw_deg = float(np.mean([m["mean_yaw_error_deg"] for m in scenario_metrics.values()]))
         overall_delta_rate = float(np.mean([m["mean_action_delta_rate_rad_s"] for m in scenario_metrics.values()]))
         overall_delta_thrust = float(np.mean([m["mean_action_delta_thrust"] for m in scenario_metrics.values()]))
+        overall_raw_delta_rate = float(np.mean([m["raw_mean_action_delta_rate_rad_s"] for m in scenario_metrics.values()]))
+        overall_raw_delta_thrust = float(np.mean([m["raw_mean_action_delta_thrust"] for m in scenario_metrics.values()]))
         overall_rms_rate = float(np.mean([m["rms_rate_cmd_rad_s"] for m in scenario_metrics.values()]))
         overall_rail_sat = float(np.mean([m["rail_saturation_frac"] for m in scenario_metrics.values()]))
 
@@ -704,6 +773,8 @@ def main(argv: list[str] | None = None) -> int:
             "rail_saturation_frac": overall_rail_sat,
             "overall_mean_action_delta_rate_rad_s": overall_delta_rate,
             "overall_mean_action_delta_thrust": overall_delta_thrust,
+            "overall_raw_mean_action_delta_rate_rad_s": overall_raw_delta_rate,
+            "overall_raw_mean_action_delta_thrust": overall_raw_delta_thrust,
             "overall_rms_rate_cmd_rad_s": overall_rms_rate,
             "overall_rail_saturation_frac": overall_rail_sat,
             "plot_path": str(plot_png),

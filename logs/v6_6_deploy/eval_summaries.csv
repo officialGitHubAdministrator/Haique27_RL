@@ -1,0 +1,16 @@
+suite,scenario,num_envs,steps,survival_rate,pos_rmse_m,mean_pos_error_m,final_pos_error_m,hover_mean_xy_err_m,roll_std_deg,pitch_std_deg,max_abs_rp_deg,mean_yaw_error_deg,mean_action_delta_rate_rad_s,raw_mean_action_delta_rate_rad_s,mean_action_delta_thrust,rail_saturation_frac
+baseline_64env,hover_10s,64,500,1.0,0.2286,0.0738,0.0102,0.0101,0.0069,0.0074,0.076,0.033,8e-05,0.01619,0.000375,0.0
+baseline_64env,moving,64,300,1.0,0.1628,0.0856,0.0348,NA,NA,NA,NA,11.323,0.03063,0.03059,0.000504,0.06901
+baseline_64env,static,64,300,1.0,1.2628,0.5851,0.6692,NA,NA,NA,NA,16.861,0.05486,0.05624,0.001454,0.11583
+full_abl_wind_64env,hover_10s,64,500,1.0,0.3059,0.145,0.0562,0.0486,2.1894,2.4815,16.662,2.225,0.08526,0.11021,0.002876,0.00162
+full_abl_wind_64env,moving,64,300,1.0,0.3187,0.1846,0.0743,NA,NA,NA,NA,15.739,0.11661,0.12957,0.002872,0.13797
+full_abl_wind_64env,static,64,300,1.0,1.3214,0.6739,1.1032,NA,NA,NA,NA,19.17,0.12325,0.1356,0.003655,0.17604
+full_zero_mean_wind_64env,hover_10s,64,500,1.0,0.2766,0.1492,0.0749,0.0712,4.6502,4.7784,32.78,2.838,0.08807,0.11203,0.002779,0.00313
+full_zero_mean_wind_64env,moving,64,300,1.0,0.273,0.1766,0.0817,NA,NA,NA,NA,13.271,0.10729,0.11933,0.002766,0.12005
+full_zero_mean_wind_64env,static,64,300,1.0,1.3515,0.6864,1.2872,NA,NA,NA,NA,20.507,0.12408,0.13608,0.003595,0.17849
+full_onnx_64env,hover_10s,64,500,1.0,0.2766,0.1492,0.0749,0.0712,4.6502,4.7784,32.78,2.838,0.08807,0.11203,0.002779,0.00313
+full_onnx_64env,moving,64,300,1.0,0.273,0.1766,0.0817,NA,NA,NA,NA,13.271,0.10729,0.11933,0.002766,0.12005
+full_onnx_64env,static,64,300,1.0,1.3515,0.6864,1.2872,NA,NA,NA,NA,20.507,0.12408,0.13608,0.003595,0.17849
+full_legacy_white_stress_64env,hover_10s,64,500,1.0,0.2739,0.1369,0.0688,0.0584,4.6569,5.0448,22.546,2.613,0.16627,0.22924,0.007633,0.00644
+full_legacy_white_stress_64env,moving,64,300,1.0,0.2715,0.1656,0.0767,NA,NA,NA,NA,13.13,0.17061,0.22418,0.007035,0.12667
+full_legacy_white_stress_64env,static,64,300,1.0,1.2352,0.6185,1.203,NA,NA,NA,NA,19.111,0.17844,0.2283,0.007624,0.17172

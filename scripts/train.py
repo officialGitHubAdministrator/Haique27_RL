@@ -400,6 +400,12 @@ def main(argv: list[str] | None = None) -> int:
             env_cfg.dr_ramp_steps = int(args.dr_ramp_steps)
 
         runner_cfg_obj = Haique27PPORunnerCfg()
+        try:
+            from isaaclab_rl.rsl_rl import check_rsl_rl_version, handle_deprecated_rsl_rl_cfg
+
+            runner_cfg_obj = handle_deprecated_rsl_rl_cfg(runner_cfg_obj, check_rsl_rl_version())
+        except ImportError:
+            pass
         runner_cfg = (
             runner_cfg_obj.to_dict()
             if hasattr(runner_cfg_obj, "to_dict")

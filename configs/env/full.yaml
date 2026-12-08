@@ -14,7 +14,9 @@ episode_length_s: 12.0
 # Action & flight envelope contract
 max_rate: 3.0
 thrust_mapping: cubic
-carrot_radius_m: 5.0
+carrot_radius_m: 4.0
+action_ema_alpha_rate: 0.65
+action_ema_alpha_thrust: 0.75
 arena_radius: 12.0
 arena_z_max: 8.0
 min_height: 0.15
@@ -36,9 +38,28 @@ thrust_gain_range: [0.82, 1.15]
 com_offset_xy_range: [-0.015, 0.015]
 rate_gain_scale_range: [0.75, 1.25]
 motor_tau_range: [0.020, 0.045]
-action_delay_steps_range: [4, 9]
+action_delay_steps_range: [0, 9]
 drag_scale_range: [0.70, 1.30]
-wind_sigma_range: [0.3, 1.5]
+wind_mean_range: [0.4, 1.5]
+wind_sigma_range: [0.25, 0.45]
+wind_z_scale: 0.35
+wind_tau_range: [3.0, 4.0]
+wind_theta: 0.285714
+
+obs_noise_model: ekf2
+ekf2_noise:
+  grav_bias_std: 0.012
+  grav_white_std: 0.003
+  ang_vel_bias_std: 0.030
+  ang_vel_white_std: 0.015
+  rel_pos_ou_sigma: 0.020
+  rel_pos_ou_tau_s: 2.0
+  rel_pos_white_std: 0.006
+  lin_vel_ou_sigma: 0.035
+  lin_vel_ou_tau_s: 1.5
+  lin_vel_white_std: 0.012
+  yaw_bias_std: 0.012
+  yaw_white_std: 0.006
 
 obs_noise_std:
   projected_gravity: 0.015

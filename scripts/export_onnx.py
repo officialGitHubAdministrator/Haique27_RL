@@ -5,7 +5,7 @@ This script runs 100% kitless on CPU without Isaac Sim or GPU dependencies.
 It fuses EmpiricalNormalization (inside the RSL-RL actor) and physical FLU CTBR
 scaling (`action_to_ctbr`) directly into the exported ONNX graph:
 
-    obs: float32[batch, 72] -> action: float32[batch, 4]  ([wx, wy, wz, thrust])
+    obs: float32[batch, 54] -> action: float32[batch, 4]  ([wx, wy, wz, thrust])
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import yaml
 
 from haique27_rl.dynamics import action_to_ctbr
 
-DEFAULT_OBS_DIM = 72
+DEFAULT_OBS_DIM = 54
 DEFAULT_ACTION_DIM = 4
 DEFAULT_MAX_RATE = 3.0
 DEFAULT_THRUST_MAPPING = "cubic"

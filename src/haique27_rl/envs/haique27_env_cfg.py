@@ -17,6 +17,7 @@ from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
+from isaaclab.sim.spawners.materials import RigidBodyMaterialBaseCfg
 from isaaclab.utils import configclass
 from isaaclab_physx.sim.schemas import PhysxArticulationCfg, PhysxRigidBodyCfg
 
@@ -26,11 +27,11 @@ REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 DEFAULT_URDF_REL_PATH: str = "assets/urdf/haique27.urdf"
 DEFAULT_URDF_ABS_PATH: str = str((REPO_ROOT / DEFAULT_URDF_REL_PATH).resolve())
 
-OBS_FRAME_DIM: int = 18
-OBS_HISTORY_LEN: int = 4
-POLICY_OBS_DIM: int = OBS_FRAME_DIM * OBS_HISTORY_LEN  # 72
-CRITIC_OBS_DIM: int = 96
 ACTION_DIM: int = 4
+ACTION_HISTORY_LEN: int = 4
+BODY_HIST_FRAME_DIM: int = 10  # projected_gravity_b(3) + base_ang_vel_b(3) + ctbr_action(4)
+POLICY_OBS_DIM: int = 54       # 4 * 10D body interaction history + 14D current task & DOB
+CRITIC_OBS_DIM: int = 75       # 54D noise-free actor features + 21D remaining privileged physics
 MAX_ACTION_DELAY_STEPS: int = 9  # 45 ms @ 200 Hz
 
 
@@ -44,13 +45,31 @@ def resolve_repo_path(path_str: str) -> Path:
 
 @configclass
 class ObsNoiseStdCfg:
-    """Per-channel Gaussian sensor noise standard deviations applied to new 18D policy frames."""
+    """Per-channel Gaussian sensor noise standard deviations applied in legacy_white mode."""
 
     projected_gravity: float = 0.0
     lin_vel: float = 0.0
     ang_vel: float = 0.0
     rel_pos_err: float = 0.0
     yaw_rad: float = 0.0
+
+
+@configclass
+class Ekf2ObsNoiseCfg:
+    """EKF2-realistic sensor noise parameters: slow bias / OU drift + light high-frequency white noise."""
+
+    grav_bias_std: float = 0.012
+    grav_white_std: float = 0.003
+    ang_vel_bias_std: float = 0.030
+    ang_vel_white_std: float = 0.015
+    rel_pos_ou_sigma: float = 0.020
+    rel_pos_ou_tau_s: float = 2.0
+    rel_pos_white_std: float = 0.006
+    lin_vel_ou_sigma: float = 0.035
+    lin_vel_ou_tau_s: float = 1.5
+    lin_vel_white_std: float = 0.012
+    yaw_bias_std: float = 0.012
+    yaw_white_std: float = 0.006
 
 
 @configclass
@@ -72,7 +91,7 @@ class Haique27SceneCfg(InteractiveSceneCfg):
                 roughness=0.85,
                 metallic=0.0,
             ),
-            physics_material=sim_utils.RigidBodyMaterialBaseCfg(
+            physics_material=RigidBodyMaterialBaseCfg(
                 static_friction=1.0,
                 dynamic_friction=1.0,
                 restitution=0.0,
@@ -171,7 +190,7 @@ class Haique27EnvCfg(DirectRLEnvCfg):
     num_envs: int = 1024
     scene: Haique27SceneCfg = Haique27SceneCfg(num_envs=1024, env_spacing=4.0)
 
-    # Gym spaces (72D actor policy, 96D privileged critic, 4D CTBR action)
+    # Gym spaces (54D actor policy, 75D privileged critic, 4D CTBR action)
     observation_space: int = POLICY_OBS_DIM
     state_space: int = CRITIC_OBS_DIM
     action_space: int = ACTION_DIM
@@ -179,12 +198,20 @@ class Haique27EnvCfg(DirectRLEnvCfg):
     # Action & flight envelope contract
     max_rate: float = 3.0
     thrust_mapping: str = "cubic"
-    carrot_radius_m: float = 5.0
+    carrot_radius_m: float = 4.0
+    action_ema_alpha_rate: float = 0.65
+    action_ema_alpha_thrust: float = 0.75
     arena_radius: float = 12.0
     arena_z_max: float = 8.0
     min_height: float = 0.15
     max_tilt_deg: float = 85.0
     soft_tilt_deg: float = 45.0
+
+    # Causal observation EMA filter (lin_vel_b & rel_pos_err_b only; attitude & gyro pass unfiltered) + momentum DOB
+    obs_ema_alpha: float = 0.65
+    dob_omega_c: float = 1.8
+    dob_clip: float = 10.0
+    dob_motor_tau_nom: float = 0.030
 
     # Inner rate PID defaults (damped kd reduces 3 Hz inner-loop ringing; M1 RateControllerCfg defaults unchanged)
     rate_kp: tuple[float, float, float] = (0.10, 0.10, 0.14)
@@ -209,16 +236,21 @@ class Haique27EnvCfg(DirectRLEnvCfg):
     motor_tau_range: tuple[float, float] = (0.030, 0.030)
     action_delay_steps_range: tuple[int, int] = (0, 0)
     drag_scale_range: tuple[float, float] = (1.0, 1.0)
+    wind_mean_range: tuple[float, float] = (0.0, 0.0)
     wind_sigma_range: tuple[float, float] = (0.0, 0.0)
-    wind_theta: float = 0.5
+    wind_z_scale: float = 0.35
+    wind_tau_range: tuple[float, float] = (3.0, 4.0)
+    wind_theta: float = 1.0 / 3.5
 
+    obs_noise_model: str = "ekf2"
     obs_noise_std: ObsNoiseStdCfg = ObsNoiseStdCfg()
+    ekf2_noise: Ekf2ObsNoiseCfg = Ekf2ObsNoiseCfg()
 
     # Hybrid 4-DoF task & initial state perturbations
-    moving_target_prob: float = 0.5
-    wp_xy_radius: float = 3.0
+    moving_target_prob: float = 0.30
+    wp_xy_radius: float = 4.0
     wp_z_range: tuple[float, float] = (1.0, 3.0)
-    switch_interval_s: tuple[float, float] = (4.5, 6.5)
+    switch_interval_s: tuple[float, float] = (3.5, 5.5)
     init_xy_range: float = 0.8
     init_z_range: float = 0.35
     init_tilt_deg: float = 10.0
@@ -227,21 +259,30 @@ class Haique27EnvCfg(DirectRLEnvCfg):
 
     # Reward weights (rate terms scaled by dt_rl = 0.02 s; crash_penalty is terminal)
     rew_alive: float = 1.20
-    rew_pos_coarse: float = 3.00
+    rew_pos_coarse: float = 6.00
     rew_pos_coarse_sigma: float = 1.50
-    rew_pos_fine: float = 7.50
-    rew_pos_fine_sigma: float = 0.40
-    rew_yaw: float = 2.40
-    rew_vel_track: float = 1.50
+    rew_pos_fine: float = 10.00
+    rew_pos_fine_sigma: float = 0.18
+    rew_yaw: float = 5.50
+    rew_vel_track: float = 3.80
+    rew_vel_track_sigma: float = 0.45
+    rew_perp_vel: float = -3.50
     rew_tilt_soft: float = -5.00
-    rew_action_smooth: float = -1.20
-    rew_thrust_smooth_mult: float = 4.00
-    rew_action_jerk: float = -0.35
-    rew_action_mag: float = 0.0
-    rew_rail_hinge: float = -60.00
+    rew_action_smooth: float = -2.00
+    rew_thrust_smooth_mult: float = 2.20
+    rew_action_jerk: float = -0.50
+    rew_action_l1: float = -0.10
+    rew_action_osc3: float = -1.20
+    rew_action_mag: float = -0.15
+    rew_rail_hinge: float = -25.00
     rew_thrust_dev: float = -4.00
-    rew_rate_reg: float = -0.05
-    rew_crash: float = -5.0
+    rew_low_alt: float = -15.00
+    rew_z_hold: float = -4.00
+    rew_rate_reg_base: float = 0.20
+    rew_rate_reg_hover: float = 1.00
+    static_speed_cap: float = 4.8
+    rew_overspeed: float = -1.50
+    rew_crash: float = -15.0
 
     def __post_init__(self) -> None:
         if self.mode in {"dr", "full"} and not self.enable_domain_randomization and self.mass_range == (1.20, 1.20):
@@ -264,7 +305,7 @@ class Haique27EnvCfg(DirectRLEnvCfg):
             self.com_offset_xy_range = (-0.015, 0.015)
             self.rate_gain_scale_range = (0.75, 1.25)
             self.motor_tau_range = (0.020, 0.045)
-            self.action_delay_steps_range = (4, 9)
+            self.action_delay_steps_range = (0, 9)
             self.drag_scale_range = (0.70, 1.30)
             self.init_tilt_deg = 30.0
             self.init_lin_vel_max = 0.6
@@ -272,7 +313,9 @@ class Haique27EnvCfg(DirectRLEnvCfg):
         if mode == "full":
             self.enable_obs_noise = True
             self.enable_wind = True
-            self.wind_sigma_range = (0.3, 1.5)
+            self.wind_mean_range = (0.4, 1.5)
+            self.wind_sigma_range = (0.25, 0.45)
+            self.wind_tau_range = (3.0, 4.0)
             self.obs_noise_std = ObsNoiseStdCfg(
                 projected_gravity=0.015,
                 lin_vel=0.04,
@@ -294,6 +337,10 @@ class Haique27EnvCfg(DirectRLEnvCfg):
                 for nk, nv in val.items():
                     if hasattr(self.obs_noise_std, nk):
                         setattr(self.obs_noise_std, nk, float(nv))
+            elif key == "ekf2_noise" and isinstance(val, dict):
+                for nk, nv in val.items():
+                    if hasattr(self.ekf2_noise, nk):
+                        setattr(self.ekf2_noise, nk, float(nv))
             elif hasattr(self, key):
                 setattr(self, key, val)
 
@@ -341,7 +388,7 @@ class Haique27EnvCfg(DirectRLEnvCfg):
             cfg.com_offset_xy_range = (-0.015, 0.015)
             cfg.rate_gain_scale_range = (0.75, 1.25)
             cfg.motor_tau_range = (0.020, 0.045)
-            cfg.action_delay_steps_range = (4, 9)
+            cfg.action_delay_steps_range = (0, 9)
             cfg.drag_scale_range = (0.70, 1.30)
             cfg.init_tilt_deg = 30.0
             cfg.init_lin_vel_max = 0.6
@@ -349,7 +396,9 @@ class Haique27EnvCfg(DirectRLEnvCfg):
         if mode == "full":
             cfg.enable_obs_noise = True
             cfg.enable_wind = True
-            cfg.wind_sigma_range = (0.3, 1.5)
+            cfg.wind_mean_range = (0.4, 1.5)
+            cfg.wind_sigma_range = (0.25, 0.45)
+            cfg.wind_tau_range = (3.0, 4.0)
             cfg.obs_noise_std = ObsNoiseStdCfg(
                 projected_gravity=0.015,
                 lin_vel=0.04,
@@ -403,7 +452,9 @@ class Haique27EnvCfg(DirectRLEnvCfg):
         self.motor_tau_range = _as_float_pair(self.motor_tau_range, "motor_tau_range")
         self.action_delay_steps_range = _as_int_pair(self.action_delay_steps_range, "action_delay_steps_range")
         self.drag_scale_range = _as_float_pair(self.drag_scale_range, "drag_scale_range")
+        self.wind_mean_range = _as_float_pair(self.wind_mean_range, "wind_mean_range")
         self.wind_sigma_range = _as_float_pair(self.wind_sigma_range, "wind_sigma_range")
+        self.wind_tau_range = _as_float_pair(self.wind_tau_range, "wind_tau_range")
         self.wp_z_range = _as_float_pair(self.wp_z_range, "wp_z_range")
         self.switch_interval_s = _as_float_pair(self.switch_interval_s, "switch_interval_s")
 
@@ -419,8 +470,12 @@ class Haique27EnvCfg(DirectRLEnvCfg):
             raise ValueError(f"motor_tau_range lower bound must be >= 0, got {self.motor_tau_range}.")
         if self.drag_scale_range[0] < 0.0:
             raise ValueError(f"drag_scale_range lower bound must be >= 0, got {self.drag_scale_range}.")
+        if self.wind_mean_range[0] < 0.0:
+            raise ValueError(f"wind_mean_range lower bound must be >= 0, got {self.wind_mean_range}.")
         if self.wind_sigma_range[0] < 0.0:
             raise ValueError(f"wind_sigma_range lower bound must be >= 0, got {self.wind_sigma_range}.")
+        if self.wind_tau_range[0] <= 0.0:
+            raise ValueError(f"wind_tau_range lower bound must be > 0, got {self.wind_tau_range}.")
         if self.action_delay_steps_range[0] < 0 or self.action_delay_steps_range[1] > MAX_ACTION_DELAY_STEPS:
             raise ValueError(
                 f"action_delay_steps_range must lie in [0, {MAX_ACTION_DELAY_STEPS}], "
@@ -433,7 +488,31 @@ class Haique27EnvCfg(DirectRLEnvCfg):
             )
         if self.max_rate <= 0.0:
             raise ValueError(f"max_rate must be > 0, got {self.max_rate}.")
+        if not (0.0 < self.obs_ema_alpha <= 1.0):
+            raise ValueError(f"obs_ema_alpha must lie in (0, 1], got {self.obs_ema_alpha}.")
+        if not (0.0 < self.action_ema_alpha_rate <= 1.0):
+            raise ValueError(
+                f"action_ema_alpha_rate must lie in (0, 1], got {self.action_ema_alpha_rate}."
+            )
+        if not (0.0 < self.action_ema_alpha_thrust <= 1.0):
+            raise ValueError(
+                f"action_ema_alpha_thrust must lie in (0, 1], got {self.action_ema_alpha_thrust}."
+            )
+        if self.dob_omega_c < 0.0:
+            raise ValueError(f"dob_omega_c must be >= 0, got {self.dob_omega_c}.")
+        if self.dob_clip <= 0.0:
+            raise ValueError(f"dob_clip must be > 0, got {self.dob_clip}.")
+        if self.dob_motor_tau_nom <= 0.0:
+            raise ValueError(f"dob_motor_tau_nom must be > 0, got {self.dob_motor_tau_nom}.")
         if self.carrot_radius_m <= 0.0:
             raise ValueError(f"carrot_radius_m must be > 0, got {self.carrot_radius_m}.")
+        if self.wind_z_scale < 0.0:
+            raise ValueError(f"wind_z_scale must be >= 0, got {self.wind_z_scale}.")
+        if self.obs_noise_model not in {"ekf2", "legacy_white"}:
+            raise ValueError(
+                f"obs_noise_model must be 'ekf2' or 'legacy_white', got {self.obs_noise_model!r}."
+            )
+        if self.ekf2_noise.rel_pos_ou_tau_s <= 0.0 or self.ekf2_noise.lin_vel_ou_tau_s <= 0.0:
+            raise ValueError("ekf2_noise OU time constants must be > 0.")
         if self.arena_radius <= 0.0:
             raise ValueError(f"arena_radius must be > 0, got {self.arena_radius}.")

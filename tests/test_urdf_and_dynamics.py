@@ -583,6 +583,44 @@ def test_aerodynamics_ground_effect_drag_ou_wind() -> None:
     for axis in range(3):
         assert abs(emp_std[axis].item() - 1.5) / 1.5 < 0.10
 
+    # Anisotropic wind_z_scale=0.35 leaves XY unchanged (~1.5 N) and scales Z std to ~0.525 N
+    aero_aniso = AerodynamicsModel(
+        AerodynamicsCfg(enable_wind=True, wind_theta=0.5, wind_sigma=1.5, wind_z_scale=0.35),
+        num_envs=4096,
+    )
+    aero_aniso.reset(sample_stationary=True)
+    for _ in range(120):
+        w_aniso = aero_aniso.step_wind(dt=0.05)
+    emp_aniso = w_aniso.std(dim=0)
+    assert abs(emp_aniso[0].item() - 1.5) / 1.5 < 0.10
+    assert abs(emp_aniso[1].item() - 1.5) / 1.5 < 0.10
+    assert abs(emp_aniso[2].item() - 0.525) / 0.525 < 0.12
+
+    # Per-env prevailing horizontal wind_mean + slower OU gust (tau=3.0..4.0 s -> theta=0.25..0.333 s^-1)
+    aero_abl = AerodynamicsModel(
+        AerodynamicsCfg(enable_wind=True, wind_theta=0.285714, wind_sigma=0.35, wind_z_scale=0.35),
+        num_envs=4096,
+    )
+    wm = torch.zeros((4096, 3))
+    wm[:2048, 0] = 1.2
+    wm[2048:, 1] = -0.8
+    wt = torch.cat([torch.full((2048,), 1.0 / 3.0), torch.full((2048,), 1.0 / 4.0)])
+    aero_abl.set_domain_params(
+        wind_mean=wm,
+        wind_sigma=torch.full((4096,), 0.35),
+        wind_theta=wt,
+    )
+    aero_abl.reset(sample_stationary=True)
+    for _ in range(100):
+        w_abl = aero_abl.step_wind(dt=0.05)
+    m_first = w_abl[:2048].mean(dim=0)
+    m_second = w_abl[2048:].mean(dim=0)
+    assert abs(m_first[0].item() - 1.2) < 0.06 and abs(m_first[1].item()) < 0.06 and abs(m_first[2].item()) < 0.03
+    assert abs(m_second[0].item()) < 0.06 and abs(m_second[1].item() + 0.8) < 0.06 and abs(m_second[2].item()) < 0.03
+    g_std = (w_abl - wm).std(dim=0)
+    assert abs(g_std[0].item() - 0.35) / 0.35 < 0.10
+    assert abs(g_std[2].item() - 0.1225) / 0.1225 < 0.12
+
 
 # ==============================================================================
 # Part 3: URDF Layer A (Kitless XML, Topology, Mass, CoM, PD Inertia, Geometry)
@@ -673,6 +711,7 @@ def _build_haique27_test_scene_cfg(num_envs: int = 2, drone_z: float = 1.2):
     import isaaclab.sim as sim_utils
     from isaaclab.assets import ArticulationCfg, AssetBaseCfg
     from isaaclab.scene import InteractiveSceneCfg
+    from isaaclab.sim.spawners.materials import RigidBodyMaterialBaseCfg
     from isaaclab.utils import configclass
     from isaaclab_physx.sim.schemas import PhysxArticulationCfg, PhysxRigidBodyCfg
 
@@ -690,7 +729,7 @@ def _build_haique27_test_scene_cfg(num_envs: int = 2, drone_z: float = 1.2):
                     roughness=0.85,
                     metallic=0.0,
                 ),
-                physics_material=sim_utils.RigidBodyMaterialBaseCfg(
+                physics_material=RigidBodyMaterialBaseCfg(
                     static_friction=1.0,
                     dynamic_friction=1.0,
                     restitution=0.0,
