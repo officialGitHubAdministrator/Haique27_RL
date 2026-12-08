@@ -1,3 +1,3 @@
-"""Haique27_RL: Autonomous Multi-Rotor RL Control Framework."""
+"""Haique 27 quadrotor reinforcement learning package."""
 
 __version__ = "0.1.0"
