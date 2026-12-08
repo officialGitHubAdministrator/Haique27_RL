@@ -36,21 +36,44 @@ def _flag(name: str, default: str = "0") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
-# Observation ablation switches.  Defaults reproduce the current 25-D single-frame input.
+# Observation ablation switches.  Defaults reproduce the v2 19-D body-frame input
+# without the integral term:
+#   e_b(3), d_feat(1), g_b(3), [cos dpsi, sin dpsi](2), omega_b(3), v_b(3), u_cmd_prev(4)
 _HISTORY_LEN = max(1, int(os.getenv("HAIQUE_HISTORY_LEN", "1")))
+_USE_BODY = _flag("HAIQUE_OBS_BODY", "1")
+_USE_DFEAT = _flag("HAIQUE_OBS_DFEAT", "1")
+_USE_GRAV_YAW = _flag("HAIQUE_OBS_GRAV_YAW", "1")
+_USE_QUAT = _flag("HAIQUE_OBS_QUAT", "0")
+_USE_YAW = _flag("HAIQUE_OBS_YAW", "1")
 _USE_VEL = _flag("HAIQUE_OBS_VEL", "1")
 _USE_OMEGA = _flag("HAIQUE_OBS_OMEGA", "1")
-_USE_INTEGRAL = _flag("HAIQUE_OBS_INTEGRAL", "1")
+_USE_INTEGRAL = _flag("HAIQUE_OBS_INTEGRAL", "0")
+_USE_LEAK = _flag("HAIQUE_OBS_LEAK", "0")
 
-# per-frame layout: e_w(3), [I_e(3)], R(9), [omega_b(3)], [v_w(3)], u_prev(4)
-_FRAME_OBS_DIM = (
-    3
-    + (3 if _USE_INTEGRAL else 0)
-    + 9
-    + (3 if _USE_OMEGA else 0)
-    + (3 if _USE_VEL else 0)
-    + 4
-)
+
+def _frame_obs_dim() -> int:
+    n = 3  # position error vector
+    if _USE_DFEAT:
+        n += 1
+    if _USE_INTEGRAL:
+        n += 3
+    if _USE_QUAT:
+        n += 4
+    elif _USE_BODY and _USE_GRAV_YAW:
+        n += 3
+        if _USE_YAW:
+            n += 2
+    else:
+        n += 9  # rotation matrix
+    if _USE_OMEGA:
+        n += 3
+    if _USE_VEL:
+        n += 3
+    n += 4  # previous command
+    return n
+
+
+_FRAME_OBS_DIM = _frame_obs_dim()
 
 
 @configclass
@@ -105,9 +128,15 @@ class QuadrotorHoverEnvCfg(DirectRLEnvCfg):
     action_space = 4
     # history_len: stack the last H frames; frame_obs_dim is the per-frame size.
     history_len: int = _HISTORY_LEN
-    use_integral: bool = _USE_INTEGRAL
-    use_omega: bool = _USE_OMEGA
+    use_body: bool = _USE_BODY
+    use_dfeat: bool = _USE_DFEAT
+    use_grav_yaw: bool = _USE_GRAV_YAW
+    use_quat: bool = _USE_QUAT
+    use_yaw: bool = _USE_YAW
     use_velocity: bool = _USE_VEL
+    use_omega: bool = _USE_OMEGA
+    use_integral: bool = _USE_INTEGRAL
+    use_leak: bool = _USE_LEAK
     frame_obs_dim: int = _FRAME_OBS_DIM
     observation_space = _HISTORY_LEN * _FRAME_OBS_DIM
     state_space = 0
@@ -180,6 +209,8 @@ class QuadrotorHoverEnvCfg(DirectRLEnvCfg):
     init_xy_range: float = float(os.getenv("HAIQUE_INIT_XY", "0.3"))
     init_z_range: float = float(os.getenv("HAIQUE_INIT_Z", "0.10"))
     waypoint_radius: float = float(os.getenv("HAIQUE_WAYPOINT", "0.0"))
+    # when waypoint tracking, aim the nose at the target; otherwise hold yaw 0
+    yaw_to_target: bool = _flag("HAIQUE_YAW_TO_TARGET", "1")
 
     # ---------------------------------------------------------------- reward
     w_pos: float = 5.0
@@ -191,6 +222,7 @@ class QuadrotorHoverEnvCfg(DirectRLEnvCfg):
     w_att: float = 0.2
     w_rate: float = 0.02
     w_yaw: float = 0.2
+    w_yaw_track: float = float(os.getenv("HAIQUE_YAW_TRACK", "0.5"))  # 1 - cos(dpsi)
     w_smooth: float = 0.10
     # damping terms to suppress hover attitude oscillation
     w_tilt: float = 0.8

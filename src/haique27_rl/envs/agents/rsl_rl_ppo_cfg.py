@@ -20,8 +20,14 @@ from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import (
     RslRlOnPolicyRunnerCfg,
     RslRlPpoActorCriticCfg,
+    RslRlPpoActorCriticRecurrentCfg,
     RslRlPpoAlgorithmCfg,
 )
+
+_USE_RNN = os.getenv("HAIQUE_POLICY_RNN", "0").strip().lower() in ("1", "true", "yes", "on")
+_RNN_TYPE = os.getenv("HAIQUE_RNN_TYPE", "gru")
+_RNN_HIDDEN = int(os.getenv("HAIQUE_RNN_HIDDEN", "64"))
+_RNN_LAYERS = int(os.getenv("HAIQUE_RNN_LAYERS", "1"))
 
 
 @configclass
@@ -34,12 +40,23 @@ class QuadrotorPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     experiment_name = os.getenv("HAIQUE_EXP", "haique27_hover")
     empirical_normalization = True
 
-    policy = RslRlPpoActorCriticCfg(
-        init_noise_std=float(os.getenv("HAIQUE_NOISE_STD", "0.3")),
-        actor_hidden_dims=[256, 128, 64],
-        critic_hidden_dims=[256, 128, 64],
-        activation="elu",
-    )
+    if _USE_RNN:
+        policy = RslRlPpoActorCriticRecurrentCfg(
+            init_noise_std=float(os.getenv("HAIQUE_NOISE_STD", "0.3")),
+            actor_hidden_dims=[256, 128],
+            critic_hidden_dims=[256, 128],
+            activation="elu",
+            rnn_type=_RNN_TYPE,
+            rnn_hidden_dim=_RNN_HIDDEN,
+            rnn_num_layers=_RNN_LAYERS,
+        )
+    else:
+        policy = RslRlPpoActorCriticCfg(
+            init_noise_std=float(os.getenv("HAIQUE_NOISE_STD", "0.3")),
+            actor_hidden_dims=[256, 128, 64],
+            critic_hidden_dims=[256, 128, 64],
+            activation="elu",
+        )
 
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,

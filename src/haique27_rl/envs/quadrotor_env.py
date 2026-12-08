@@ -65,6 +65,14 @@ class QuadrotorHoverEnv(DirectRLEnv):
         self._pos_err_w = torch.zeros(self.num_envs, 3, device=self.device)
         self._pos_err_b = torch.zeros(self.num_envs, 3, device=self.device)
         self._tilt = torch.zeros(self.num_envs, device=self.device)
+        self._d_feat = torch.zeros(self.num_envs, 1, device=self.device)
+        self._g_b = torch.zeros(self.num_envs, 3, device=self.device)
+        self._g_b[:, 2] = 1.0
+        self._yaw_cos = torch.ones(self.num_envs, 1, device=self.device)
+        self._yaw_sin = torch.zeros(self.num_envs, 1, device=self.device)
+        self._target_yaw = torch.zeros(self.num_envs, device=self.device)
+        self._cmd_prev = torch.zeros(self.num_envs, self.num_actions, device=self.device)
+        self._prev_cmd = torch.zeros(self.num_envs, self.num_actions, device=self.device)
 
         self._delay_steps = torch.ones(self.num_envs, dtype=torch.long, device=self.device)
         self._act_hist = torch.zeros(
@@ -109,9 +117,18 @@ class QuadrotorHoverEnv(DirectRLEnv):
 
         self._dt = self.cfg.sim.dt * self.cfg.decimation
         noise_parts = [self.cfg.noise_pos] * 3
+        if self.cfg.use_dfeat:
+            noise_parts += [0.0]
         if self.cfg.use_integral:
             noise_parts += [0.0] * 3
-        noise_parts += [0.0] * 9
+        if self.cfg.use_quat:
+            noise_parts += [self.cfg.noise_quat] * 4
+        elif self.cfg.use_body and self.cfg.use_grav_yaw:
+            noise_parts += [0.0] * 3
+            if self.cfg.use_yaw:
+                noise_parts += [self.cfg.noise_quat] * 2
+        else:
+            noise_parts += [0.0] * 9
         if self.cfg.use_omega:
             noise_parts += [self.cfg.noise_rate] * 3
         if self.cfg.use_velocity:
@@ -136,6 +153,8 @@ class QuadrotorHoverEnv(DirectRLEnv):
         }
         self._pos_err_sq = torch.zeros(self.num_envs, device=self.device)
         self._pos_err_cnt = torch.zeros(self.num_envs, device=self.device)
+        self._yaw_err_sq = torch.zeros(self.num_envs, device=self.device)
+        self._yaw_err_cnt = torch.zeros(self.num_envs, device=self.device)
         self._e_int = torch.zeros(self.num_envs, 3, device=self.device)
         self._prev_dist = torch.zeros(self.num_envs, device=self.device)
         self._term_counts = torch.zeros(5, device=self.device)
@@ -170,6 +189,12 @@ class QuadrotorHoverEnv(DirectRLEnv):
             dim=-1,
         )
 
+    @staticmethod
+    def _yaw_from_quat(quat_xyzw: torch.Tensor) -> torch.Tensor:
+        """Yaw angle from an xyzw quaternion (world<-body)."""
+        x, y, z, w = quat_xyzw.unbind(-1)
+        return torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
     def _dr_scale(self) -> float:
         if self.cfg.dr_ramp_steps <= 0:
             return float(self.cfg.dr_scale)
@@ -196,6 +221,9 @@ class QuadrotorHoverEnv(DirectRLEnv):
         self._trace_step += 1
 
         self._actions.copy_(actions)
+        # commanded-action history for the observation (no leak)
+        self._prev_cmd.copy_(self._cmd_prev)
+        self._cmd_prev = actions.clone()
 
         self._act_hist = torch.roll(self._act_hist, shifts=1, dims=1)
         self._act_hist[:, 0, :] = actions
@@ -362,6 +390,15 @@ class QuadrotorHoverEnv(DirectRLEnv):
                 1.0 - 2.0 * (self._quat[:, 0] ** 2 + self._quat[:, 1] ** 2), -1.0, 1.0
             )
         )
+        # compressed distance feature: log1p(norm(e_w)), shape (N, 1)
+        dist = torch.norm(self._pos_err_w, dim=-1, keepdim=True)
+        self._d_feat = torch.log1p(dist)
+        # gravity direction in body frame = third row of R (world<-body)
+        self._g_b = self._rot[:, 6:9]
+        yaw = self._yaw_from_quat(self._quat)
+        dpsi = self._target_yaw - yaw
+        self._yaw_cos = torch.cos(dpsi).unsqueeze(-1)
+        self._yaw_sin = torch.sin(dpsi).unsqueeze(-1)
 
     def _compute_terminated(self) -> torch.Tensor:
         local = self._pos_w - self.scene.env_origins
@@ -381,15 +418,36 @@ class QuadrotorHoverEnv(DirectRLEnv):
         self._e_int = (self._e_int + self._pos_err_w * self._dt).clamp(
             -self.cfg.integral_limit, self.cfg.integral_limit
         )
-        parts = [self._pos_err_w]
+        if self.cfg.use_body:
+            e_vec = self._pos_err_b
+        else:
+            e_vec = self._pos_err_w
+        parts = [e_vec]
+        if self.cfg.use_dfeat:
+            parts.append(self._d_feat)
         if self.cfg.use_integral:
-            parts.append(self._e_int)
-        parts.append(self._rot)
+            if self.cfg.use_body:
+                parts.append(
+                    quat_apply_inverse(self._xyzw(self._quat), self._e_int)
+                )
+            else:
+                parts.append(self._e_int)
+        if self.cfg.use_quat:
+            parts.append(self._quat)
+        elif self.cfg.use_body and self.cfg.use_grav_yaw:
+            parts.append(self._g_b)
+            if self.cfg.use_yaw:
+                parts.append(self._yaw_cos)
+                parts.append(self._yaw_sin)
+        else:
+            parts.append(self._rot)
         if self.cfg.use_omega:
             parts.append(self._ang_vel_b)
         if self.cfg.use_velocity:
-            parts.append(self._vel_w)
-        parts.append(self._executed)
+            parts.append(self._vel_b if self.cfg.use_body else self._vel_w)
+        # previous command the policy actually sent; use executed only for the
+        # deliberate leak-ablation (HAIQUE_OBS_LEAK=1)
+        parts.append(self._executed if self.cfg.use_leak else self._cmd_prev)
         obs = torch.cat(parts, dim=-1)
 
         if self.cfg.enable_obs_noise:
@@ -424,7 +482,7 @@ class QuadrotorHoverEnv(DirectRLEnv):
         pos_err = torch.norm(self._pos_err_b, dim=-1)
         vel_err = torch.norm(self._vel_b, dim=-1)
         rate_track = torch.norm(self._ang_vel_b - self._rate_cmd, dim=-1)
-        smooth = torch.norm(self._executed - self._prev_executed, dim=-1)
+        smooth = torch.norm(self._cmd_prev - self._prev_cmd, dim=-1)
         terminated = self._compute_terminated()
 
         terms = {
@@ -442,6 +500,7 @@ class QuadrotorHoverEnv(DirectRLEnv):
             * (self._rate_cmd[:, 0] ** 2 + self._rate_cmd[:, 1] ** 2),
             "rate": -self.cfg.w_rate * rate_track**2,
             "yaw": -self.cfg.w_yaw * self._ang_vel_b[:, 2] ** 2,
+            "yaw_track": -self.cfg.w_yaw_track * (1.0 - self._yaw_cos[:, 0]),
             "smooth": -self.cfg.w_smooth * smooth**2,
             "alive": self.cfg.r_alive * torch.ones_like(pos_err),
             "crash": -self.cfg.crash_penalty * terminated.float(),
@@ -455,6 +514,9 @@ class QuadrotorHoverEnv(DirectRLEnv):
             self._episode_sums[key] += value
         self._pos_err_sq += pos_err**2
         self._pos_err_cnt += 1.0
+        yaw_err = torch.atan2(self._yaw_sin[:, 0], self._yaw_cos[:, 0]).abs()
+        self._yaw_err_sq += yaw_err**2
+        self._yaw_err_cnt += 1.0
         self._prev_dist.copy_(pos_err)
         return reward
 
@@ -484,8 +546,13 @@ class QuadrotorHoverEnv(DirectRLEnv):
         extras["Metrics/hover_rmse"] = torch.sqrt(
             self._pos_err_sq[env_ids] / self._pos_err_cnt[env_ids].clamp(min=1.0)
         ).mean()
+        extras["Metrics/yaw_rmse"] = torch.sqrt(
+            self._yaw_err_sq[env_ids] / self._yaw_err_cnt[env_ids].clamp(min=1.0)
+        ).mean()
         self._pos_err_sq[env_ids] = 0.0
         self._pos_err_cnt[env_ids] = 0.0
+        self._yaw_err_sq[env_ids] = 0.0
+        self._yaw_err_cnt[env_ids] = 0.0
 
         local = pos_now - self.scene.env_origins[env_ids]
         self._term_counts[0] += (local[:, 2] < self.cfg.min_height).sum()
@@ -549,6 +616,14 @@ class QuadrotorHoverEnv(DirectRLEnv):
             self._target_local[env_ids] - local_pos, dim=-1
         )
 
+        # target yaw: nose toward the waypoint, or hold zero
+        if self.cfg.yaw_to_target and self.cfg.waypoint_radius > 0.0:
+            self._target_yaw[env_ids] = torch.atan2(
+                self._target_local[env_ids, 1], self._target_local[env_ids, 0]
+            )
+        else:
+            self._target_yaw[env_ids] = 0.0
+
         yaw = sample_uniform(-math.pi, math.pi, (n,), self.device)
         quat = torch.zeros(n, 4, device=self.device)
         # [FIX 6/6] In xyzw, z is index 2 and w is index 3 (was writing w->0, z->3)
@@ -576,6 +651,8 @@ class QuadrotorHoverEnv(DirectRLEnv):
         self._actions[env_ids] = 0.0
         self._executed[env_ids] = 0.0
         self._prev_executed[env_ids] = 0.0
+        self._cmd_prev[env_ids] = 0.0
+        self._prev_cmd[env_ids] = 0.0
         self._act_hist[env_ids] = 0.0
         self._rate_cmd[env_ids] = 0.0
         self._rate_cmd_filt[env_ids] = 0.0
@@ -673,7 +750,10 @@ class QuadrotorHoverEnv(DirectRLEnv):
             idx = env_ids.detach().cpu().numpy()
             scale = self._mass_scale[env_ids].detach().cpu().numpy()
             out[idx] = out[idx] * scale.reshape(-1, *([1] * (out.ndim - 1)))
-            view.set_masses(out.reshape(shape), idx)
+            view.set_masses(
+                torch.as_tensor(out.reshape(shape), device=self.device, dtype=torch.float32),
+                torch.as_tensor(idx, device=self.device, dtype=torch.long),
+            )
         except Exception as exc:  # noqa: BLE001 - backend may not support mass DR
             if not self._mass_warned:
                 print(f"[QuadrotorHoverEnv] mass DR disabled: {exc}")
@@ -701,7 +781,10 @@ class QuadrotorHoverEnv(DirectRLEnv):
                 self._mass_scale[env_ids] * self._inertia_scale[env_ids]
             ).detach().cpu().numpy()
             out[idx] = out[idx] * scale.reshape(-1, *([1] * (out.ndim - 1)))
-            view.set_inertias(out.reshape(shape), idx)
+            view.set_inertias(
+                torch.as_tensor(out.reshape(shape), device=self.device, dtype=torch.float32),
+                torch.as_tensor(idx, device=self.device, dtype=torch.long),
+            )
             self._torque_scale_fallback = False
         except Exception as exc:  # noqa: BLE001
             if not getattr(self, "_inertia_warned", False):
