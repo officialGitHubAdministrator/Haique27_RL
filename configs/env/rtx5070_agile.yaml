@@ -1,0 +1,7 @@
+# RTX 5070 Laptop (8 GiB VRAM) Agile Stage 3 warm-start preset
+stage: 3
+action_history: 2
+ppo:
+  num_envs: 512
+  num_steps_per_env: 32
+  stage3_iters: 400

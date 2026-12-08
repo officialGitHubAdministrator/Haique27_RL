@@ -1,317 +1,133 @@
-"""Coordinate frame and native XYZW quaternion math utilities for Haique27 RL.
+"""Quaternion and SO(3) rotation utilities with explicit frame & element conventions.
 
-Conventions:
-    - Body frame: FLU (+X Forward, +Y Left, +Z Up)
-    - World frame: ENU (+X East, +Y North, +Z Up)
-    - PX4 frame: FRD (+X Forward, +Y Right, +Z Down)
-    - Simulator quaternions: native Isaac Lab 3.0 ``(x, y, z, w)`` (XYZW), Hamilton unit
-      quaternion representing ``body -> world`` rotation, identity ``[0, 0, 0, 1]``.
-
-This module uses only pure PyTorch and the Python standard library so all math
-primitives run cleanly in kitless CPU/GPU unit tests without launching Isaac Sim.
+Frame convention:
+  - Body frame: FLU (+X Forward, +Y Left, +Z Up)
+  - World frame: ENU / Z-Up (+Z Up, gravity unit vector [0, 0, -1])
+  - Internal quaternion: q_wb = (w, x, y, z) mapping body-frame vectors to world frame
+  - Isaac Lab 3.0 boundary quaternion: (x, y, z, w) -> explicitly converted via xyzw_to_wxyz
 """
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 
-def _validate_last_dim(tensor: torch.Tensor, expected: int, name: str) -> None:
-    if tensor.ndim == 0 or tensor.shape[-1] != expected:
-        raise ValueError(f"Expected '{name}' with shape (..., {expected}), got {tuple(tensor.shape)}.")
+def xyzw_to_wxyz(q_xyzw: torch.Tensor) -> torch.Tensor:
+    """Convert Isaac Lab 3.0 (x, y, z, w) quaternion to internal (w, x, y, z)."""
+    return torch.stack(
+        [q_xyzw[..., 3], q_xyzw[..., 0], q_xyzw[..., 1], q_xyzw[..., 2]], dim=-1
+    )
 
 
-def flu_to_frd_rates(rates_flu: torch.Tensor) -> torch.Tensor:
-    """Convert body angular rates from FLU (Forward-Left-Up) to FRD (Forward-Right-Down).
+def wxyz_to_xyzw(q_wxyz: torch.Tensor) -> torch.Tensor:
+    """Convert internal (w, x, y, z) quaternion to Isaac Lab 3.0 (x, y, z, w)."""
+    return torch.stack(
+        [q_wxyz[..., 1], q_wxyz[..., 2], q_wxyz[..., 3], q_wxyz[..., 0]], dim=-1
+    )
 
-    Args:
-        rates_flu: Tensor of shape ``(..., 3)`` containing ``[wx, wy, wz]`` in FLU.
 
-    Returns:
-        Tensor of shape ``(..., 3)`` containing ``[wx, -wy, -wz]`` in FRD.
+def quat_normalize(q_wxyz: torch.Tensor, eps: float = 1.0e-8) -> torch.Tensor:
+    """Normalize quaternion to unit norm; fallback to identity (1, 0, 0, 0) if degenerate."""
+    norm = torch.linalg.norm(q_wxyz, dim=-1, keepdim=True)
+    safe = norm > eps
+    identity = torch.zeros_like(q_wxyz)
+    identity[..., 0] = 1.0
+    return torch.where(safe, q_wxyz / norm.clamp(min=eps), identity)
+
+
+def quat_canonical_sign(q_wxyz: torch.Tensor, eps: float = 1.0e-6) -> torch.Tensor:
+    """Deterministic hemisphere canonicalization for episode initial frames.
+
+    Selects the sign of the first component among (w, x, y, z) with |c| >= eps to be positive.
     """
-    _validate_last_dim(rates_flu, 3, "rates_flu")
-    scale = rates_flu.new_tensor([1.0, -1.0, -1.0])
-    return rates_flu * scale
-
-
-def frd_to_flu_rates(rates_frd: torch.Tensor) -> torch.Tensor:
-    """Convert body angular rates from FRD (Forward-Right-Down) to FLU (Forward-Left-Up).
-
-    Args:
-        rates_frd: Tensor of shape ``(..., 3)`` containing ``[wx, wy, wz]`` in FRD.
-
-    Returns:
-        Tensor of shape ``(..., 3)`` in FLU.
-    """
-    _validate_last_dim(rates_frd, 3, "rates_frd")
-    return flu_to_frd_rates(rates_frd)
-
-
-def normalize_quaternion(quat_xyzw: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """Normalize an ``(x, y, z, w)`` quaternion to unit length.
-
-    Args:
-        quat_xyzw: Tensor of shape ``(..., 4)`` where index ``3`` is scalar ``w``.
-        eps: Minimum norm clamp to prevent division by zero on degenerate inputs.
-
-    Returns:
-        Normalized quaternion tensor of shape ``(..., 4)`` in ``(x, y, z, w)`` order.
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    norm = torch.linalg.norm(quat_xyzw, dim=-1, keepdim=True)
-    return quat_xyzw / torch.clamp(norm, min=eps)
-
-
-def quat_xyzw_to_wxyz(quat_xyzw: torch.Tensor) -> torch.Tensor:
-    """Convert quaternion from Isaac Lab ``(x, y, z, w)`` to ``(w, x, y, z)`` order.
-
-    Args:
-        quat_xyzw: Tensor of shape ``(..., 4)`` in ``(x, y, z, w)`` order.
-
-    Returns:
-        Tensor of shape ``(..., 4)`` in ``(w, x, y, z)`` order.
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    return torch.roll(quat_xyzw, shifts=1, dims=-1)
-
-
-def quat_wxyz_to_xyzw(quat_wxyz: torch.Tensor) -> torch.Tensor:
-    """Convert quaternion from ``(w, x, y, z)`` to Isaac Lab ``(x, y, z, w)`` order.
-
-    Args:
-        quat_wxyz: Tensor of shape ``(..., 4)`` in ``(w, x, y, z)`` order.
-
-    Returns:
-        Tensor of shape ``(..., 4)`` in ``(x, y, z, w)`` order.
-    """
-    _validate_last_dim(quat_wxyz, 4, "quat_wxyz")
-    return torch.roll(quat_wxyz, shifts=-1, dims=-1)
-
-
-def quat_mul_xyzw(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
-    """Multiply two quaternions ``q1 * q2`` in ``(x, y, z, w)`` order.
-
-    Args:
-        q1: First quaternion of shape ``(..., 4)``.
-        q2: Second quaternion of shape ``(..., 4)``.
-
-    Returns:
-        Product quaternion ``q1 * q2`` of shape ``(..., 4)`` in ``(x, y, z, w)`` order.
-    """
-    _validate_last_dim(q1, 4, "q1")
-    _validate_last_dim(q2, 4, "q2")
-    q1_b, q2_b = torch.broadcast_tensors(q1, q2)
-    x1, y1, z1, w1 = q1_b.unbind(-1)
-    x2, y2, z2, w2 = q2_b.unbind(-1)
-
-    ww = (z1 + x1) * (x2 + y2)
-    yy = (w1 - y1) * (w2 + z2)
-    zz = (w1 + y1) * (w2 - z2)
-    xx = ww + yy + zz
-    qq = 0.5 * (xx + (z1 - x1) * (x2 - y2))
-    w = qq - ww + (z1 - y1) * (y2 - z2)
-    x = qq - xx + (x1 + w1) * (x2 + w2)
-    y = qq - yy + (w1 - x1) * (y2 + z2)
-    z = qq - zz + (z1 + y1) * (w2 - x2)
-    return torch.stack([x, y, z, w], dim=-1)
-
-
-def quat_apply_xyzw(quat_xyzw: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
-    """Rotate 3D vector ``vec`` from body frame to world frame using ``(x, y, z, w)`` quaternion.
-
-    Args:
-        quat_xyzw: Quaternion in ``(x, y, z, w)`` order, shape ``(..., 4)``.
-        vec: 3D vector(s) in shape ``(..., 3)``.
-
-    Returns:
-        Rotated vector(s) ``R_wb @ vec`` of broadcast shape ``(..., 3)``.
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    _validate_last_dim(vec, 3, "vec")
-    q = normalize_quaternion(quat_xyzw)
-    xyz, v = torch.broadcast_tensors(q[..., :3], vec)
-    t = torch.cross(xyz, v, dim=-1) * 2.0
-    return v + q[..., 3:4] * t + torch.cross(xyz, t, dim=-1)
-
-
-def quat_apply_inverse_xyzw(quat_xyzw: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
-    """Apply inverse rotation ``R_wb^T @ vec`` (world -> body) using ``(x, y, z, w)`` quaternion.
-
-    Args:
-        quat_xyzw: Quaternion in ``(x, y, z, w)`` order, shape ``(..., 4)``.
-        vec: 3D vector(s) in shape ``(..., 3)``.
-
-    Returns:
-        Inverse-rotated vector(s) ``R_wb^T @ vec`` of broadcast shape ``(..., 3)``.
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    _validate_last_dim(vec, 3, "vec")
-    q = normalize_quaternion(quat_xyzw)
-    xyz, v = torch.broadcast_tensors(q[..., :3], vec)
-    t = torch.cross(xyz, v, dim=-1) * 2.0
-    return v - q[..., 3:4] * t + torch.cross(xyz, t, dim=-1)
-
-
-def matrix_from_quat_xyzw(quat_xyzw: torch.Tensor) -> torch.Tensor:
-    """Convert ``(x, y, z, w)`` quaternion(s) to rotation matrix ``R_wb`` (body -> world).
-
-    Matches ``isaaclab.utils.math.matrix_from_quat``.
-
-    Args:
-        quat_xyzw: Quaternion in ``(x, y, z, w)`` order, shape ``(..., 4)``.
-
-    Returns:
-        Rotation matrices of shape ``(..., 3, 3)``.
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    i, j, k, r = quat_xyzw.unbind(-1)
-    two_s = 2.0 / torch.clamp((quat_xyzw * quat_xyzw).sum(-1), min=1e-12)
-
-    o = torch.stack(
-        (
-            1.0 - two_s * (j * j + k * k),
-            two_s * (i * j - k * r),
-            two_s * (i * k + j * r),
-            two_s * (i * j + k * r),
-            1.0 - two_s * (i * i + k * k),
-            two_s * (j * k - i * r),
-            two_s * (i * k - j * r),
-            two_s * (j * k + i * r),
-            1.0 - two_s * (i * i + j * j),
+    q = quat_normalize(q_wxyz)
+    w, x, y, z = q.unbind(-1)
+    neg = torch.where(
+        w.abs() >= eps,
+        w < 0.0,
+        torch.where(
+            x.abs() >= eps,
+            x < 0.0,
+            torch.where(y.abs() >= eps, y < 0.0, z < 0.0),
         ),
+    )
+    return torch.where(neg.unsqueeze(-1), -q, q)
+
+
+def quat_align_continuity(q_wxyz: torch.Tensor, q_prev_wxyz: torch.Tensor) -> torch.Tensor:
+    """Enforce temporal sign continuity: flip q if dot(q, q_prev) < 0."""
+    q = quat_normalize(q_wxyz)
+    dot = torch.sum(q * q_prev_wxyz, dim=-1, keepdim=True)
+    return torch.where(dot < 0.0, -q, q)
+
+
+def quat_mul_wxyz(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+    """Hamilton product q1 (x) q2 in (w, x, y, z) order."""
+    w1, x1, y1, z1 = q1.unbind(-1)
+    w2, x2, y2, z2 = q2.unbind(-1)
+    return torch.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
         dim=-1,
     )
-    return o.reshape(quat_xyzw.shape[:-1] + (3, 3))
 
 
-def euler_xyz_from_quat_xyzw(
-    quat_xyzw: torch.Tensor, wrap_to_2pi: bool = False
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert ``(x, y, z, w)`` quaternion(s) to extrinsic XYZ Euler angles ``(roll, pitch, yaw)``.
-
-    Matches ``isaaclab.utils.math.euler_xyz_from_quat`` while supporting arbitrary batch dims.
-
-    Args:
-        quat_xyzw: Quaternion in ``(x, y, z, w)`` order, shape ``(..., 4)``.
-        wrap_to_2pi: If True, wrap outputs into ``[0, 2*pi)`` instead of ``(-pi, pi]``.
-
-    Returns:
-        Tuple ``(roll, pitch, yaw)``, each of shape ``quat_xyzw.shape[:-1]``.
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    q = normalize_quaternion(quat_xyzw)
-    q_x, q_y, q_z, q_w = q.unbind(-1)
-
-    sin_roll = 2.0 * (q_w * q_x + q_y * q_z)
-    cos_roll = 1.0 - 2.0 * (q_x * q_x + q_y * q_y)
-    roll = torch.atan2(sin_roll, cos_roll)
-
-    sin_pitch = 2.0 * (q_w * q_y - q_z * q_x)
-    half_pi = torch.full_like(sin_pitch, math.pi / 2.0)
-    pitch = torch.where(
-        torch.abs(sin_pitch) >= 1.0,
-        torch.copysign(half_pi, sin_pitch),
-        torch.asin(torch.clamp(sin_pitch, -1.0, 1.0)),
-    )
-
-    sin_yaw = 2.0 * (q_w * q_z + q_x * q_y)
-    cos_yaw = 1.0 - 2.0 * (q_y * q_y + q_z * q_z)
-    yaw = torch.atan2(sin_yaw, cos_yaw)
-
-    if wrap_to_2pi:
-        two_pi = 2.0 * torch.pi
-        return roll % two_pi, pitch % two_pi, yaw % two_pi
-    return roll, pitch, yaw
+def quat_from_euler_xyz_wxyz(
+    roll: torch.Tensor, pitch: torch.Tensor, yaw: torch.Tensor
+) -> torch.Tensor:
+    """Construct q_wb = q_z(yaw) (x) q_y(pitch) (x) q_x(roll) in (w, x, y, z) order."""
+    cr, sr = torch.cos(0.5 * roll), torch.sin(0.5 * roll)
+    cp, sp = torch.cos(0.5 * pitch), torch.sin(0.5 * pitch)
+    cy, sy = torch.cos(0.5 * yaw), torch.sin(0.5 * yaw)
+    w = cr * cp * cy + sr * sp * sy
+    x = sr * cp * cy - cr * sp * sy
+    y = cr * sp * cy + sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    return quat_normalize(torch.stack([w, x, y, z], dim=-1))
 
 
-def quat_from_euler_xyz_xyzw(roll: torch.Tensor, pitch: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
-    """Convert extrinsic XYZ Euler angles ``(roll, pitch, yaw)`` in radians to ``(x, y, z, w)`` quaternion.
-
-    Matches ``isaaclab.utils.math.quat_from_euler_xyz``.
-
-    Args:
-        roll: Rotation around X-axis in radians.
-        pitch: Rotation around Y-axis in radians.
-        yaw: Rotation around Z-axis in radians.
-
-    Returns:
-        Quaternion tensor in ``(x, y, z, w)`` order of broadcast shape ``(..., 4)``.
-    """
-    roll, pitch, yaw = torch.broadcast_tensors(roll, pitch, yaw)
-    cy = torch.cos(yaw * 0.5)
-    sy = torch.sin(yaw * 0.5)
-    cr = torch.cos(roll * 0.5)
-    sr = torch.sin(roll * 0.5)
-    cp = torch.cos(pitch * 0.5)
-    sp = torch.sin(pitch * 0.5)
-
-    qw = cy * cr * cp + sy * sr * sp
-    qx = cy * sr * cp - sy * cr * sp
-    qy = cy * cr * sp + sy * sr * cp
-    qz = sy * cr * cp - cy * sr * sp
-    return torch.stack([qx, qy, qz, qw], dim=-1)
+def quat_from_axis_angle_wxyz(axis_angle: torch.Tensor) -> torch.Tensor:
+    """Exponential map from 3D rotation vector (rad) to unit quaternion (w, x, y, z)."""
+    theta = torch.linalg.norm(axis_angle, dim=-1, keepdim=True)
+    half = 0.5 * theta
+    # sinc(half) = sin(half)/theta = 0.5 * sin(half)/half, safe near 0
+    small = theta < 1.0e-5
+    scale = torch.where(small, 0.5 - (theta * theta) / 48.0, torch.sin(half) / theta.clamp(min=1.0e-8))
+    w = torch.cos(half)
+    xyz = axis_angle * scale
+    return quat_normalize(torch.cat([w, xyz], dim=-1))
 
 
-def projected_gravity_from_quat_xyzw(quat_xyzw: torch.Tensor) -> torch.Tensor:
-    """Compute unit ENU gravity ``[0, 0, -1]`` rotated into body FLU frame: ``R_wb^T @ [0, 0, -1]``.
-
-    Args:
-        quat_xyzw: Body-to-world orientation in ``(x, y, z, w)`` order, shape ``(..., 4)``.
-
-    Returns:
-        Projected gravity vector in FLU body frame, shape ``(..., 3)`` (``[0, 0, -1]`` at level hover).
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    q = normalize_quaternion(quat_xyzw)
-    x, y, z, w = q.unbind(-1)
-    gx = 2.0 * (w * y - x * z)
-    gy = -2.0 * (w * x + y * z)
-    gz = 2.0 * (x * x + y * y) - 1.0
-    return torch.stack([gx, gy, gz], dim=-1)
+def rot_matrix_from_quat_wxyz(q_wxyz: torch.Tensor) -> torch.Tensor:
+    """Return R_wb of shape (..., 3, 3) mapping body-frame vectors to world frame."""
+    q = quat_normalize(q_wxyz)
+    w, x, y, z = q.unbind(-1)
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    row0 = torch.stack([1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)], dim=-1)
+    row1 = torch.stack([2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)], dim=-1)
+    row2 = torch.stack([2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)], dim=-1)
+    return torch.stack([row0, row1, row2], dim=-2)
 
 
-def yaw_from_quat_xyzw(quat_xyzw: torch.Tensor) -> torch.Tensor:
-    """Extract world ENU +Z yaw angle in ``(-pi, pi]`` from ``(x, y, z, w)`` quaternion.
-
-    Args:
-        quat_xyzw: Orientation in ``(x, y, z, w)`` order, shape ``(..., 4)``.
-
-    Returns:
-        Yaw angle in radians, shape ``quat_xyzw.shape[:-1]``.
-    """
-    _validate_last_dim(quat_xyzw, 4, "quat_xyzw")
-    q = normalize_quaternion(quat_xyzw)
-    x, y, z, w = q.unbind(-1)
-    return torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+def rotate_body_to_world(q_wxyz: torch.Tensor, v_body: torch.Tensor) -> torch.Tensor:
+    """Compute v_world = R_wb @ v_body."""
+    R_wb = rot_matrix_from_quat_wxyz(q_wxyz)
+    return torch.einsum("...ij,...j->...i", R_wb, v_body)
 
 
-def wrap_angle_pi(angle: torch.Tensor) -> torch.Tensor:
-    """Wrap angles in radians to ``[-pi, pi]``, matching ``isaaclab.utils.math.wrap_to_pi``.
-
-    Odd positive multiples of ``pi`` map to ``+pi`` and odd negative multiples map to ``-pi``.
-
-    Args:
-        angle: Tensor of angles in radians of any shape.
-
-    Returns:
-        Wrapped angles in ``[-pi, pi]``.
-    """
-    wrapped = (angle + torch.pi) % (2.0 * torch.pi)
-    return torch.where((wrapped == 0.0) & (angle > 0.0), torch.pi, wrapped - torch.pi)
+def rotate_world_to_body(q_wxyz: torch.Tensor, v_world: torch.Tensor) -> torch.Tensor:
+    """Compute v_body = R_wb^T @ v_world."""
+    R_wb = rot_matrix_from_quat_wxyz(q_wxyz)
+    return torch.einsum("...ji,...j->...i", R_wb, v_world)
 
 
-def yaw_error_cos_sin(target_yaw: torch.Tensor, current_yaw: torch.Tensor) -> torch.Tensor:
-    """Compute continuous ``[cos(delta_yaw), sin(delta_yaw)]`` where ``delta_yaw = wrap_pi(target - current)``.
-
-    Args:
-        target_yaw: Target yaw angle(s) in radians.
-        current_yaw: Current yaw angle(s) in radians.
-
-    Returns:
-        Tensor of shape ``(..., 2)`` containing ``[cos(delta_yaw), sin(delta_yaw)]``.
-    """
-    delta = wrap_angle_pi(target_yaw - current_yaw)
-    return torch.stack([torch.cos(delta), torch.sin(delta)], dim=-1)
+def gravity_body_from_quat_wxyz(q_wxyz: torch.Tensor) -> torch.Tensor:
+    """Compute g_body = R_wb^T @ [0, 0, -1]^T (unit gravity vector in FLU body frame)."""
+    R_wb = rot_matrix_from_quat_wxyz(q_wxyz)
+    return -R_wb[..., 2, :]

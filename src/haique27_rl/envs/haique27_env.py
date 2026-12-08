@@ -1,1150 +1,852 @@
-"""Haique27 4-DoF CTBR Quadrotor DirectRLEnv for Isaac Lab 3.0.0.
-
-Implements a 50 Hz RL / 200 Hz inner-loop physics environment with:
-- Strictly SE(2) world-yaw-invariant 72D (4 x 18D) FLU policy observation stack
-- 96D noise-free FLU privileged critic observation
-- 200 Hz action delay queue (20-45 ms in DR/full; 0 ms in baseline)
-- 200 Hz PX4-representative inner rate PID, 4-motor X-frame mixer with [0, 23.16 * gain]
-  saturation, first-order motor lag, ground effect, body drag, and OU turbulent wind
-- Full Sim2Real domain randomization with linear curriculum ramp (dr_ramp_steps)
-- Zero privileged mass leaks into thrust and zero hidden 1/cos(tilt) compensation
-"""
+"""Isaac Lab 3.0 DirectRLEnv for Haique27 three-layer hierarchical decoupled RL control."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
-import gymnasium as gym
+import numpy as np
 import torch
-
 from isaaclab.assets import Articulation
 from isaaclab.envs import DirectRLEnv
-from isaaclab.envs.common import VecEnvObs, VecEnvStepReturn
 
-from haique27_rl.dynamics import (
-    AerodynamicsCfg,
-    AerodynamicsModel,
-    PropulsionCfg,
-    PropulsionModel,
-    QuadrotorMixer,
-    QuadrotorMixerCfg,
-    RateController,
-    RateControllerCfg,
-    TAU_HOVER_NOMINAL,
-    action_to_ctbr,
-    ctbr_to_raw_action,
-)
-from haique27_rl.envs.haique27_env_cfg import (
-    CRITIC_OBS_DIM,
-    Haique27EnvCfg,
-    MAX_ACTION_DELAY_STEPS,
-    OBS_FRAME_DIM,
-    OBS_HISTORY_LEN,
-    POLICY_OBS_DIM,
-)
 from haique27_rl.utils.math_utils import (
-    projected_gravity_from_quat_xyzw,
-    quat_apply_inverse_xyzw,
-    quat_apply_xyzw,
-    quat_from_euler_xyz_xyzw,
-    wrap_angle_pi,
-    yaw_error_cos_sin,
-    yaw_from_quat_xyzw,
+    quat_from_euler_xyz_wxyz,
+    rot_matrix_from_quat_wxyz,
+    rotate_body_to_world,
+    wxyz_to_xyzw,
+    xyzw_to_wxyz,
+)
+
+from haique27_rl.envs.config import ACTION_DIM, DEG2RAD, RAD2DEG, HierarchicalConfig
+from haique27_rl.dynamics.rate_controller import HierarchicalFlightController
+from haique27_rl.envs.haique27_env_cfg import HierarchicalEnvCfg
+from haique27_rl.utils.obs_adapter import HierarchicalObsAdapter
+from haique27_rl.dynamics.outer_loop import GeometricOuterLoop
+from haique27_rl.dynamics.trajectory import (
+    MODE_BENCH_RATE,
+    MODE_HOVER_DIST,
+    MODE_P2P_WAYPOINTS,
+    MODE_SMOOTH_TRAJ,
+    MultiTaskReferenceGenerator,
 )
 
 
-class Haique27Env(DirectRLEnv):
-    """Isaac Lab 3.0 DirectRLEnv for Haique27 7-inch quadrotor 4-DoF CTBR tracking."""
+@dataclass
+class EvalScenarioSpec:
+    """Deterministic replay specification for bench (Proposal Page-9 KPIs) & flight evaluation."""
 
-    cfg: Haique27EnvCfg
+    scenario_id: str
+    group: str  # "B1".."B4", "F1".."F5"
+    label: str
+    is_bench: bool
+    duration_s: float
+    init_pos: tuple[float, float, float]
+    init_rpy_deg: tuple[float, float, float]
+    mass_scale: float = 1.0
+    inertia_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    thrust_coeff: float = 1.0
+    thrust_exp: float = 1.90
+    motor_tau: float = 0.025
+    com_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    aero_scale: float = 1.0
+    delay_steps: int = 0
+    # Precomputed per-step trajectories (T, 3) / (T,) attached at runtime
+    pos_ref_traj: np.ndarray | None = None
+    vel_ref_traj: np.ndarray | None = None
+    acc_ref_traj: np.ndarray | None = None
+    yaw_ref_traj: np.ndarray | None = None
+    bench_omega_traj: np.ndarray | None = None
+    ext_force_w_traj: np.ndarray | None = None
+    ext_torque_b_traj: np.ndarray | None = None
+    noise_seed: int = 1001
+    meta: dict[str, Any] | None = None
 
-    def __init__(self, cfg: Haique27EnvCfg, render_mode: str | None = None, **kwargs: Any) -> None:
+
+class HierarchicalFlightEnv(DirectRLEnv):
+    """Three-layer decoupled environment: Geometric Outer Loop -> 100 Hz RL CTBR -> 500 Hz FC & Powertrain."""
+
+    cfg: HierarchicalEnvCfg
+
+    def __init__(self, cfg: HierarchicalEnvCfg, render_mode: str | None = None, **kwargs):
+        self.h_cfg = (
+            HierarchicalConfig.from_dict(cfg.h_cfg_dict)
+            if cfg.h_cfg_dict is not None
+            else HierarchicalConfig()
+        )
         super().__init__(cfg, render_mode, **kwargs)
 
         self.drone: Articulation = self.scene["drone"]
-        body_ids, body_names = self.drone.find_bodies("base_link")
-        if len(body_ids) != 1:
-            raise RuntimeError(f"Expected single 'base_link' body in URDF, found {body_names} ({body_ids}).")
-        self._body_ids: list[int] = list(body_ids)
-        self._body_id: int = int(body_ids[0])
+        self.policy_dt = self.h_cfg.policy_dt
+        self.phys_dt = self.h_cfg.timing.physics_dt
+        self.t_nom = self.h_cfg.powertrain.mass_nom * self.h_cfg.powertrain.gravity
+        self.t_max_nom = 4.0 * self.h_cfg.powertrain.motor_f_max
 
-        # Read nominal inertial properties dynamically from the spawned URDF (supports URDF swaps)
-        body_mass_0 = self.drone.data.body_mass.torch[0].clone()
-        self._nominal_total_mass_kg: float = float(body_mass_0.sum().item())
-        self._base_mass_kg: float = float(self._nominal_total_mass_kg - float(body_mass_0[self._body_id].item()))
-        self._nominal_base_link_inertia: torch.Tensor = (
-            self.drone.data.body_inertia.torch[0, self._body_id].clone().to(device=self.device, dtype=torch.float32)
-        )
-        self._nominal_com_b: torch.Tensor = (
-            self.drone.data.body_com_pose_b.torch[0, self._body_id, :3]
-            .clone()
-            .to(device=self.device, dtype=torch.float32)
-        )
+        base_seed = int(cfg.seed if cfg.seed is not None else 11)
+        self._dr_gen = torch.Generator(device=self.device).manual_seed(base_seed * 2027 + 31)
+        self._noise_gen = torch.Generator(device=self.device).manual_seed(base_seed * 3037 + 53)
 
-        # M1 pure-PyTorch dynamics stack
-        self.propulsion = PropulsionModel(
-            PropulsionCfg(thrust_mapping=self.cfg.thrust_mapping),
-            num_envs=self.num_envs,
-            device=self.device,
-        )
-        self.mixer = QuadrotorMixer(QuadrotorMixerCfg(), device=self.device)
-        self.rate_controller = RateController(
-            RateControllerCfg(
-                kp=self.cfg.rate_kp,
-                ki=self.cfg.rate_ki,
-                kd=self.cfg.rate_kd,
-            ),
-            num_envs=self.num_envs,
-            device=self.device,
-        )
-        self.aero = AerodynamicsModel(
-            AerodynamicsCfg(
-                enable_ground_effect=self.cfg.enable_ground_effect,
-                enable_wind=self.cfg.enable_wind,
-                wind_theta=self.cfg.wind_theta,
-                wind_sigma=self.cfg.wind_sigma_range[1],
-            ),
-            num_envs=self.num_envs,
-            device=self.device,
+        self.ref_gen = MultiTaskReferenceGenerator(self.h_cfg, self.num_envs, self.device, seed=base_seed)
+        self.outer_loop = GeometricOuterLoop(self.h_cfg, self.num_envs, self.device)
+        self.fc = HierarchicalFlightController(self.h_cfg, self.num_envs, self.device)
+        self.obs_adapter = HierarchicalObsAdapter(
+            self.h_cfg,
+            self.num_envs,
+            self.device,
+            enable_sensor_noise=cfg.enable_sensor_noise,
         )
 
-        # Public per-environment DR parameter buffers
-        self._env_arange = torch.arange(self.num_envs, dtype=torch.long, device=self.device)
-        self.mass_scale = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
-        self.inertia_scale = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
-        self.thrust_gain = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
-        self.com_offset = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
-        self.motor_tau = torch.full((self.num_envs,), 0.030, dtype=torch.float32, device=self.device)
-        self.rate_gain_scale = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
-        self.drag_scale = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
-        self.wind_sigma = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self.action_delay_steps = torch.full(
-            (self.num_envs,),
-            int(self.cfg.baseline_action_delay_steps),
-            dtype=torch.long,
-            device=self.device,
-        )
+        self._ext_force_buf = torch.zeros(self.num_envs, 1, 3, device=self.device)
+        self._ext_torque_buf = torch.zeros(self.num_envs, 1, 3, device=self.device)
 
-        # 200 Hz action delay ring buffer: (num_envs, 10, 4) storing physical FLU CTBR commands
-        self._nominal_hover_ctbr = torch.tensor(
-            [0.0, 0.0, 0.0, TAU_HOVER_NOMINAL], dtype=torch.float32, device=self.device
-        )
-        self._nominal_hover_raw = self.ctbr_to_raw_action(self._nominal_hover_ctbr)
-        self._action_delay_buffer = (
-            self._nominal_hover_ctbr.view(1, 1, 4)
-            .expand(self.num_envs, MAX_ACTION_DELAY_STEPS + 1, 4)
-            .clone()
-        )
-        self._raw_action = self._nominal_hover_raw.unsqueeze(0).expand(self.num_envs, 4).clone()
-        self._prev_raw_action = self._raw_action.clone()
-        self._prev2_raw_action = self._raw_action.clone()
-        self._cmd_ctbr = self._nominal_hover_ctbr.unsqueeze(0).expand(self.num_envs, 4).clone()
-        self._last_ctbr = self._cmd_ctbr.clone()
+        # Active step nominal commands from outer loop (or bench mode)
+        self.omega_ref = torch.zeros(self.num_envs, 3, device=self.device)
+        self.thrust_ref = torch.full((self.num_envs,), self.t_nom, device=self.device)
+        self._omega_ref_active = torch.zeros(self.num_envs, 3, device=self.device)
 
-        # 4-frame observation history stacks: oldest-to-newest [t-3, t-2, t-1, t]
-        self._obs_history_policy = torch.zeros(
-            (self.num_envs, OBS_HISTORY_LEN, OBS_FRAME_DIM), dtype=torch.float32, device=self.device
-        )
-        self._obs_history_clean = torch.zeros(
-            (self.num_envs, OBS_HISTORY_LEN, OBS_FRAME_DIM), dtype=torch.float32, device=self.device
-        )
-        self._just_reset = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
-        self._pending_history_shift: bool = False
-        self._final_obs_just_captured: bool = False
+        # Shared altitude hold integral used ONLY in bench mode (pure rate testing)
+        self._bench_alt_int = torch.zeros(self.num_envs, device=self.device)
+        self._bench_z_ref = torch.full((self.num_envs,), self.h_cfg.timing.init_z_m, device=self.device)
 
-        # Public 4-DoF target state buffers (world ENU)
-        self.target_pos_w = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
-        self.target_yaw = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self.target_vel_w = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
-        self._is_moving_target = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._manual_target_override = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._next_switch_step = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        # Per-episode DR tensors
+        self.mass_scale = torch.ones(self.num_envs, device=self.device)
+        self.inertia_scale = torch.ones(self.num_envs, 3, device=self.device)
+        self.thrust_coeff = torch.ones(self.num_envs, device=self.device)
+        self.thrust_exp = torch.full((self.num_envs,), self.h_cfg.powertrain.thrust_exponent_nom, device=self.device)
+        self.motor_tau = torch.full((self.num_envs,), self.h_cfg.powertrain.motor_tau_nom, device=self.device)
+        self.com_offset = torch.zeros(self.num_envs, 3, device=self.device)
+        self.aero_scale = torch.ones(self.num_envs, device=self.device)
+        self.delay_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
 
-        # Analytical 3D Lissajous / helical moving-target parameters (local ENU)
-        self._traj_center = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
-        self._traj_amp = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
-        self._traj_omega = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
-        self._traj_phase = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
-        self._traj_yaw_tangent = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._traj_yaw0 = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self._traj_omega_psi = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        self._mass_nominal: torch.Tensor | None = None
+        self._inertia_nominal: torch.Tensor | None = None
+        self._torque_scale_fallback: bool = False
 
-        # Termination diagnostics & episode metric accumulators
-        self._term_ground = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._term_arena = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._term_flip = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._term_nonfinite = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        self._last_pos_err = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self._last_yaw_err_deg = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        # Composite external disturbances (wind + OU gust + force push + torque impulse)
+        self._wind_const = torch.zeros(self.num_envs, 3, device=self.device)
+        self._wind_ou = torch.zeros(self.num_envs, 3, device=self.device)
+        self._fpush_active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._fpush_t0 = torch.zeros(self.num_envs, device=self.device)
+        self._fpush_t1 = torch.zeros(self.num_envs, device=self.device)
+        self._fpush_vec = torch.zeros(self.num_envs, 3, device=self.device)
 
-        self._episode_sums: dict[str, torch.Tensor] = {
-            key: torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-            for key in (
-                "alive",
-                "pos_coarse",
-                "pos_fine",
-                "yaw",
-                "vel_track",
-                "tilt_soft",
-                "action_smooth",
-                "action_jerk",
-                "action_mag",
-                "action_rail",
-                "thrust_dev",
-                "rate_reg",
-                "crash",
-                "pos_error_m",
-                "yaw_error_deg",
-            )
+        self._tpulse_active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._tpulse_t0 = torch.zeros(self.num_envs, device=self.device)
+        self._tpulse_t1 = torch.zeros(self.num_envs, device=self.device)
+        self._tpulse_vec = torch.zeros(self.num_envs, 3, device=self.device)
+
+        self.ext_force_world = torch.zeros(self.num_envs, 3, device=self.device)
+        self.ext_torque_body = torch.zeros(self.num_envs, 3, device=self.device)
+
+        # Reward / termination trackers
+        self._prev_action = torch.zeros(self.num_envs, ACTION_DIM, device=self.device)
+        self._curr_action = torch.zeros(self.num_envs, ACTION_DIM, device=self.device)
+        self._has_prev_step = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._prev_omega_true = torch.zeros(self.num_envs, 3, device=self.device)
+        self._diverge_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self._diverge_limit = max(1, int(round(self.h_cfg.timing.diverge_hold_s / self.policy_dt)))
+        self._diverge_rad = self.h_cfg.timing.diverge_rate_deg_s * DEG2RAD
+        self._min_cos_tilt = math.cos(self.h_cfg.timing.max_tilt_deg * DEG2RAD)
+
+        self._just_reset = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._reset_q_wxyz = torch.zeros(self.num_envs, 4, device=self.device)
+        self._reset_q_wxyz[:, 0] = 1.0
+        self._reset_pos_local = torch.zeros(self.num_envs, 3, device=self.device)
+
+        self._substep_counter = 0
+        self._substep_motor_sat_sum = torch.zeros(self.num_envs, device=self.device)
+        self.last_motor_sat_frac = torch.zeros(self.num_envs, device=self.device)
+        self.last_failure_code = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.last_telemetry: dict[str, torch.Tensor] = {}
+
+        self._total_env_steps = 0
+        self._ep_sums = {
+            k: torch.zeros(self.num_envs, device=self.device)
+            for k in ("rate", "pos_settle", "smooth", "ang_acc", "motor_sat", "alive", "crash", "total")
         }
+        # Episode-level physical tracking error accumulators logged to TensorBoard (Metrics/*)
+        self._ep_steps = torch.zeros(self.num_envs, device=self.device)
+        self._ep_rate_err_sum = torch.zeros(self.num_envs, device=self.device)
+        self._ep_flight_steps = torch.zeros(self.num_envs, device=self.device)
+        self._ep_flight_pos_err_sum = torch.zeros(self.num_envs, device=self.device)
+        self._ep_flight_z_err_sum = torch.zeros(self.num_envs, device=self.device)
+        self._ep_hover_steps = torch.zeros(self.num_envs, device=self.device)
+        self._ep_hover_pos_err_sum = torch.zeros(self.num_envs, device=self.device)
+        self._ep_hover_z_err_sum = torch.zeros(self.num_envs, device=self.device)
+        self._last_hover_pos_err = 0.0
+        self._last_hover_z_err = 0.0
+        self._last_flight_pos_err = 0.0
+        self._last_flight_z_err = 0.0
 
-        # Precompute angular thresholds in radians
-        self._max_tilt_rad: float = math.radians(self.cfg.max_tilt_deg)
-        self._soft_tilt_rad: float = math.radians(self.cfg.soft_tilt_deg)
+        # Deterministic evaluation replay storage
+        self._eval_specs: list[EvalScenarioSpec] | None = None
+        self._eval_pos_ref: torch.Tensor | None = None
+        self._eval_vel_ref: torch.Tensor | None = None
+        self._eval_acc_ref: torch.Tensor | None = None
+        self._eval_yaw_ref: torch.Tensor | None = None
+        self._eval_bench_omega: torch.Tensor | None = None
+        self._eval_ext_force_w: torch.Tensor | None = None
+        self._eval_ext_torque_b: torch.Tensor | None = None
 
-    # ------------------------------------------------------------------
-    # Gym Space Override
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _t(v: Any) -> torch.Tensor:
+        return v.torch if hasattr(v, "torch") else v
 
-    def _configure_gym_env_spaces(self) -> None:
-        super()._configure_gym_env_spaces()
-        self.observation_space = gym.vector.utils.batch_space(self.single_observation_space, self.num_envs)
+    @staticmethod
+    def failure_code_to_str(code: int) -> str:
+        return {
+            0: "none",
+            1: "ground_contact",
+            2: "ceiling_oob",
+            3: "xy_oob",
+            4: "excessive_tilt",
+            5: "rate_divergence",
+            6: "non_finite",
+        }.get(int(code), f"unknown_{code}")
 
-    # ------------------------------------------------------------------
-    # Public Properties & Control Helpers
-    # ------------------------------------------------------------------
-
-    @property
-    def dr_scale(self) -> float:
-        """Current domain randomization curriculum scale in [0.0, 1.0]."""
-        if not self.cfg.enable_domain_randomization:
+    def _current_dr_scale(self) -> float:
+        dr = self.h_cfg.dr
+        if not dr.enable_dr:
             return 0.0
-        if self.cfg.dr_ramp_steps <= 0:
+        if dr.dr_ramp_steps <= 0:
             return 1.0
-        frac = min(1.0, float(self.common_step_counter) / float(self.cfg.dr_ramp_steps))
-        val = self.cfg.dr_scale_min + (1.0 - self.cfg.dr_scale_min) * frac
-        return float(max(0.0, min(1.0, val)))
+        frac = min(1.0, self._total_env_steps / float(dr.dr_ramp_steps))
+        return dr.dr_scale_start + (1.0 - dr.dr_scale_start) * frac
 
-    @property
-    def motor_thrusts(self) -> torch.Tensor:
-        """Current actual per-motor thrusts of shape (num_envs, 4) in Newtons."""
-        return self.propulsion.motor_thrusts
+    def set_eval_specs(self, specs: list[EvalScenarioSpec]) -> None:
+        if len(specs) > self.num_envs:
+            raise ValueError(f"Got {len(specs)} specs > num_envs={self.num_envs}")
+        padded = list(specs)
+        while len(padded) < self.num_envs:
+            padded.append(specs[-1])
+        self._eval_specs = padded
 
-    @property
-    def term_ground_contact(self) -> torch.Tensor:
-        """Boolean mask (num_envs,) of ground-contact terminations from the most recent step."""
-        return self._term_ground
+        max_t = self.h_cfg.episode_steps
+        pos_r = torch.zeros(self.num_envs, max_t, 3, device=self.device)
+        vel_r = torch.zeros(self.num_envs, max_t, 3, device=self.device)
+        acc_r = torch.zeros(self.num_envs, max_t, 3, device=self.device)
+        yaw_r = torch.zeros(self.num_envs, max_t, device=self.device)
+        bom_r = torch.zeros(self.num_envs, max_t, 3, device=self.device)
+        ef_r = torch.zeros(self.num_envs, max_t, 3, device=self.device)
+        et_r = torch.zeros(self.num_envs, max_t, 3, device=self.device)
 
-    @property
-    def term_arena_exit(self) -> torch.Tensor:
-        """Boolean mask (num_envs,) of arena-exit terminations from the most recent step."""
-        return self._term_arena
+        for i, sp in enumerate(padded):
+            pos_r[i, :, 0] = sp.init_pos[0]
+            pos_r[i, :, 1] = sp.init_pos[1]
+            pos_r[i, :, 2] = sp.init_pos[2]
+            if sp.pos_ref_traj is not None:
+                L = min(max_t, len(sp.pos_ref_traj))
+                pos_r[i, :L] = torch.from_numpy(sp.pos_ref_traj[:L]).to(self.device)
+                if L < max_t:
+                    pos_r[i, L:] = pos_r[i, L - 1]
+            if sp.vel_ref_traj is not None:
+                L = min(max_t, len(sp.vel_ref_traj))
+                vel_r[i, :L] = torch.from_numpy(sp.vel_ref_traj[:L]).to(self.device)
+            if sp.acc_ref_traj is not None:
+                L = min(max_t, len(sp.acc_ref_traj))
+                acc_r[i, :L] = torch.from_numpy(sp.acc_ref_traj[:L]).to(self.device)
+            if sp.yaw_ref_traj is not None:
+                L = min(max_t, len(sp.yaw_ref_traj))
+                yaw_r[i, :L] = torch.from_numpy(sp.yaw_ref_traj[:L]).to(self.device)
+                if L < max_t:
+                    yaw_r[i, L:] = yaw_r[i, L - 1]
+            if sp.bench_omega_traj is not None:
+                L = min(max_t, len(sp.bench_omega_traj))
+                bom_r[i, :L] = torch.from_numpy(sp.bench_omega_traj[:L]).to(self.device)
+            if sp.ext_force_w_traj is not None:
+                L = min(max_t, len(sp.ext_force_w_traj))
+                ef_r[i, :L] = torch.from_numpy(sp.ext_force_w_traj[:L]).to(self.device)
+            if sp.ext_torque_b_traj is not None:
+                L = min(max_t, len(sp.ext_torque_b_traj))
+                et_r[i, :L] = torch.from_numpy(sp.ext_torque_b_traj[:L]).to(self.device)
 
-    @property
-    def term_flip(self) -> torch.Tensor:
-        """Boolean mask (num_envs,) of flip (> max_tilt_deg) terminations from the most recent step."""
-        return self._term_flip
+        self._eval_pos_ref = pos_r
+        self._eval_vel_ref = vel_r
+        self._eval_acc_ref = acc_r
+        self._eval_yaw_ref = yaw_r
+        self._eval_bench_omega = bom_r
+        self._eval_ext_force_w = ef_r
+        self._eval_ext_torque_b = et_r
+        self._noise_gen.manual_seed(int(specs[0].noise_seed) ^ 0x5A5A5A5A)
 
-    @property
-    def term_nonfinite(self) -> torch.Tensor:
-        """Boolean mask (num_envs,) of non-finite state terminations from the most recent step."""
-        return self._term_nonfinite
+    def _read_sim_state(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        q_wxyz = xyzw_to_wxyz(self._t(self.drone.data.root_quat_w))
+        pos_local = self._t(self.drone.data.root_pos_w) - self.scene.env_origins
+        vel_w = self._t(self.drone.data.root_lin_vel_w)
+        vel_b = self._t(self.drone.data.root_lin_vel_b)
+        omega_b = self._t(self.drone.data.root_ang_vel_b)
+        return q_wxyz, pos_local, vel_w, vel_b, omega_b
 
-    def get_motor_thrusts(self) -> torch.Tensor:
-        """Return a cloned (num_envs, 4) tensor of actual per-motor thrusts in Newtons."""
-        return self.propulsion.motor_thrusts.clone()
-
-    def raw_action_to_ctbr(self, raw_action: torch.Tensor) -> torch.Tensor:
-        """Convert raw policy action in [-1, 1]^4 to physical FLU CTBR [wx, wy, wz, thrust_0_1]."""
-        return action_to_ctbr(
-            raw_action,
-            max_rate=self.cfg.max_rate,
-            thrust_mapping=self.cfg.thrust_mapping,
-        )
-
-    def ctbr_to_raw_action(self, ctbr: torch.Tensor) -> torch.Tensor:
-        """Convert physical FLU CTBR [wx, wy, wz, thrust_0_1] to raw [-1, 1]^4 action."""
-        return ctbr_to_raw_action(
-            ctbr,
-            max_rate=self.cfg.max_rate,
-            thrust_mapping=self.cfg.thrust_mapping,
-        )
-
-    def step_ctbr(self, ctbr: torch.Tensor) -> VecEnvStepReturn:
-        """Step the environment using physical FLU CTBR commands [wx, wy, wz, thrust_0_1]."""
-        raw = self.ctbr_to_raw_action(ctbr.to(device=self.device, dtype=torch.float32))
-        return self.step(raw)
-
-    def _resolve_env_ids(self, env_ids: Sequence[int] | torch.Tensor | None) -> torch.Tensor:
-        if env_ids is None:
-            return self._env_arange
-        if isinstance(env_ids, torch.Tensor):
-            return env_ids.to(device=self.device, dtype=torch.long).reshape(-1)
-        return torch.tensor(list(env_ids), dtype=torch.long, device=self.device)
-
-    def set_target_poses(
-        self,
-        pos_w: torch.Tensor,
-        yaw: torch.Tensor,
-        vel_w: torch.Tensor | None = None,
-        env_ids: Sequence[int] | torch.Tensor | None = None,
-    ) -> None:
-        """Programmatically override 4-DoF world-ENU targets for selected environments."""
-        ids = self._resolve_env_ids(env_ids)
-        self.target_pos_w[ids] = pos_w.to(device=self.device, dtype=torch.float32)
-        self.target_yaw[ids] = wrap_angle_pi(yaw.to(device=self.device, dtype=torch.float32).reshape(-1))
-        if vel_w is not None:
-            self.target_vel_w[ids] = vel_w.to(device=self.device, dtype=torch.float32)
-        else:
-            self.target_vel_w[ids] = 0.0
-        self._manual_target_override[ids] = True
-
-    def set_domain_params(
-        self,
-        env_ids: Sequence[int] | torch.Tensor | None = None,
-        *,
-        mass_scale: torch.Tensor | None = None,
-        inertia_scale: torch.Tensor | None = None,
-        thrust_gain: torch.Tensor | None = None,
-        com_offset: torch.Tensor | None = None,
-        motor_tau: torch.Tensor | None = None,
-        rate_gain_scale: torch.Tensor | None = None,
-        drag_scale: torch.Tensor | None = None,
-        wind_sigma: torch.Tensor | None = None,
-        action_delay_steps: torch.Tensor | None = None,
-    ) -> None:
-        """Update per-environment domain parameters and sync PhysX & dynamics modules."""
-        ids = self._resolve_env_ids(env_ids)
-        n = len(ids)
-        if n == 0:
+    def _update_disturbances_for_step(self, env_ids: torch.Tensor) -> None:
+        if env_ids.numel() == 0:
+            return
+        if self.cfg.eval_mode and self._eval_ext_force_w is not None and self._eval_ext_torque_b is not None:
+            st = self.episode_length_buf[env_ids].long().clamp(0, self.h_cfg.episode_steps - 1)
+            self.ext_force_world[env_ids] = self._eval_ext_force_w[env_ids, st]
+            self.ext_torque_body[env_ids] = self._eval_ext_torque_b[env_ids, st]
             return
 
-        physx_dirty = False
-
-        if mass_scale is not None:
-            ms = mass_scale.to(device=self.device, dtype=torch.float32).reshape(-1)
-            self.mass_scale[ids] = ms
-            target_total = self._nominal_total_mass_kg * ms
-            base_link_mass = torch.clamp(target_total - self._base_mass_kg, min=0.01).unsqueeze(-1)
-            self.drone.set_masses_index(masses=base_link_mass, body_ids=self._body_ids, env_ids=ids)
-            physx_dirty = True
-
-        if inertia_scale is not None:
-            isc = inertia_scale.to(device=self.device, dtype=torch.float32).reshape(-1)
-            self.inertia_scale[ids] = isc
-            scaled_inertia = (self._nominal_base_link_inertia.unsqueeze(0) * isc.unsqueeze(-1)).unsqueeze(1)
-            self.drone.set_inertias_index(inertias=scaled_inertia, body_ids=self._body_ids, env_ids=ids)
-            physx_dirty = True
-
-        if com_offset is not None:
-            co = com_offset.to(device=self.device, dtype=torch.float32)
-            if co.ndim == 1:
-                co = co.unsqueeze(0).expand(n, -1)
-            if co.shape[-1] == 2:
-                co = torch.cat([co, torch.zeros((n, 1), dtype=torch.float32, device=self.device)], dim=-1)
-            self.com_offset[ids] = co
-            coms = torch.zeros((n, 1, 7), dtype=torch.float32, device=self.device)
-            coms[:, 0, :3] = self._nominal_com_b.unsqueeze(0) + co
-            coms[:, 0, 6] = 1.0  # XYZW identity orientation
-            self.drone.set_coms_index(coms=coms, body_ids=self._body_ids, env_ids=ids)
-            physx_dirty = True
-
-        if physx_dirty:
-            self._flush_physx_inertial_properties()
-
-        if thrust_gain is not None:
-            tg = thrust_gain.to(device=self.device, dtype=torch.float32).reshape(-1)
-            self.thrust_gain[ids] = tg
-            self.propulsion.set_domain_params(env_ids=ids, thrust_gain=tg)
-
-        if motor_tau is not None:
-            mt = motor_tau.to(device=self.device, dtype=torch.float32).reshape(-1)
-            self.motor_tau[ids] = mt
-            self.propulsion.set_domain_params(env_ids=ids, motor_tau=mt)
-
-        if rate_gain_scale is not None:
-            rg = rate_gain_scale.to(device=self.device, dtype=torch.float32).reshape(-1)
-            self.rate_gain_scale[ids] = rg
-            self.rate_controller.set_domain_params(env_ids=ids, rate_gain_scale=rg)
-
-        if drag_scale is not None:
-            ds = drag_scale.to(device=self.device, dtype=torch.float32).reshape(-1)
-            self.drag_scale[ids] = ds
-            self.aero.set_domain_params(env_ids=ids, drag_scale=ds)
-
-        if wind_sigma is not None:
-            ws = wind_sigma.to(device=self.device, dtype=torch.float32).reshape(-1)
-            self.wind_sigma[ids] = ws
-            self.aero.set_domain_params(env_ids=ids, wind_sigma=ws)
-            # Clear stale stochastic wind when explicitly overridden via set_domain_params
-            self.aero.reset(env_ids=ids, sample_stationary=False)
-
-        if action_delay_steps is not None:
-            ad = torch.clamp(
-                action_delay_steps.to(device=self.device, dtype=torch.long).reshape(-1),
-                min=0,
-                max=MAX_ACTION_DELAY_STEPS,
-            )
-            self.action_delay_steps[ids] = ad
-
-    def _flush_physx_inertial_properties(self) -> None:
-        """Commit dirty mass/inertia/CoM writes to the PhysX GPU articulation cache without advancing state."""
-        self.scene.write_data_to_sim()
-        try:
-            import omni.physx
-
-            saved_pose = self.drone.data.root_link_pose_w.torch.clone()
-            saved_vel = self.drone.data.root_link_vel_w.torch.clone()
-            physx_sim = omni.physx.get_physx_simulation_interface()
-            physx_sim.simulate(1e-6, 0.0)
-            physx_sim.fetch_results()
-            self.drone.write_root_link_pose_to_sim_index(root_pose=saved_pose, env_ids=self._env_arange)
-            self.drone.write_root_velocity_to_sim_index(root_velocity=saved_vel, env_ids=self._env_arange)
-            self.scene.write_data_to_sim()
-            self.sim.forward()
-        except Exception:
-            pass
-
-    def compute_observations(self) -> VecEnvObs:
-        """Publicly recompute observations (current frame + critic) without shifting history."""
-        self.obs_buf = self._compute_observations()
-        return self.obs_buf
-
-    def get_observations(self) -> VecEnvObs:
-        """Public alias to recompute and return the current observation dictionary."""
-        return self.compute_observations()
-
-    def reset_idx(self, env_ids: Sequence[int] | torch.Tensor) -> None:
-        """Public partial reset of a subset of environments without disturbing unreset histories."""
-        ids = self._resolve_env_ids(env_ids)
-        if len(ids) == 0:
+        dr = self.h_cfg.dr
+        s = self._current_dr_scale()
+        if not dr.enable_disturbances or s <= 0.0:
+            self.ext_force_world[env_ids] = 0.0
+            self.ext_torque_body[env_ids] = 0.0
             return
-        self._reset_idx(ids)
-        # Immediately refresh only reset env_ids in history and obs_buf
-        frame_clean, frame_policy, critic_obs = self._build_current_frames_and_critic(env_ids=ids)
-        self._obs_history_clean[ids] = frame_clean.unsqueeze(1).expand(-1, OBS_HISTORY_LEN, -1)
-        self._obs_history_policy[ids] = frame_policy.unsqueeze(1).expand(-1, OBS_HISTORY_LEN, -1)
-        self._just_reset[ids] = False
-        if isinstance(getattr(self, "obs_buf", None), dict):
-            self.obs_buf["policy"][ids] = self._obs_history_policy[ids].reshape(len(ids), POLICY_OBS_DIM)
-            self.obs_buf["critic"][ids] = critic_obs
 
-    # ------------------------------------------------------------------
-    # DirectRLEnv Core Hooks
-    # ------------------------------------------------------------------
+        # Advance OU wind gust
+        noise = torch.randn((env_ids.numel(), 3), device=self.device, generator=self._dr_gen)
+        ou_cur = self._wind_ou[env_ids]
+        ou_next = (
+            ou_cur
+            - dr.wind_ou_theta * ou_cur * self.policy_dt
+            + (dr.wind_ou_sigma_n * s) * math.sqrt(2.0 * dr.wind_ou_theta * self.policy_dt) * noise
+        )
+        ou_next[:, 2] *= 0.4  # vertical gusts milder than horizontal wind
+        self._wind_ou[env_ids] = ou_next
 
+        t_now = self.episode_length_buf[env_ids].float() * self.policy_dt
+        in_push = (
+            self._fpush_active[env_ids]
+            & (t_now >= self._fpush_t0[env_ids] - 1e-6)
+            & (t_now < self._fpush_t1[env_ids] - 1e-6)
+        )
+        f_push = torch.where(in_push.unsqueeze(-1), self._fpush_vec[env_ids], torch.zeros_like(ou_next))
+        # No wind force in bench mode (bench tests pure rotational disturbance)
+        flight_mask = (~self.ref_gen.is_bench[env_ids]).float().unsqueeze(-1)
+        self.ext_force_world[env_ids] = (self._wind_const[env_ids] + ou_next + f_push) * flight_mask
+
+        in_tp = (
+            self._tpulse_active[env_ids]
+            & (t_now >= self._tpulse_t0[env_ids] - 1e-6)
+            & (t_now < self._tpulse_t1[env_ids] - 1e-6)
+        )
+        self.ext_torque_body[env_ids] = torch.where(
+            in_tp.unsqueeze(-1), self._tpulse_vec[env_ids], torch.zeros_like(ou_next)
+        )
+
+    # ------------------------------------------------------------------ step hooks
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        clipped = torch.clamp(actions.to(device=self.device, dtype=torch.float32), min=-1.0, max=1.0)
-        self._prev2_raw_action.copy_(self._prev_raw_action)
-        self._prev_raw_action.copy_(self._raw_action)
-        self._raw_action.copy_(clipped)
-        # Map raw action -> physical FLU CTBR (strictly independent of mass and tilt)
-        self._cmd_ctbr = self.raw_action_to_ctbr(clipped)
-        self._last_ctbr.copy_(self._cmd_ctbr)
-        self._pending_history_shift = True
+        self._total_env_steps += self.num_envs
+        a_clip = torch.clamp(actions, -1.0, 1.0)
+        _, _, _, _, omega_true = self._read_sim_state()
+        self._prev_omega_true.copy_(omega_true)
+        self._omega_ref_active.copy_(self.omega_ref)
+
+        self._prev_action.copy_(self._curr_action)
+        self._curr_action.copy_(a_clip)
+
+        self.fc.push_ctbr_command(
+            omega_ref=self.omega_ref,
+            thrust_ref=self.thrust_ref,
+            action_clipped=a_clip,
+            is_bench=self.ref_gen.is_bench,
+        )
+        self.obs_adapter.record_issued_action(a_clip)
+        self._substep_counter = 0
+        self._substep_motor_sat_sum.zero_()
 
     def _apply_action(self) -> None:
-        # 1. Shift 200 Hz CTBR delay queue and read per-env delayed command
-        self._action_delay_buffer[:, 1:, :] = self._action_delay_buffer[:, :-1, :].clone()
-        self._action_delay_buffer[:, 0, :] = self._cmd_ctbr
-        delayed_ctbr = self._action_delay_buffer[self._env_arange, self.action_delay_steps]
-
-        omega_cmd_flu = delayed_ctbr[:, :3]
-        thrust_cmd = delayed_ctbr[:, 3]
-
-        # 2. Read body-frame FLU state from Isaac Lab 3.0 ProxyArray (.torch)
-        pos_w = self.drone.data.root_link_pos_w.torch
-        quat_xyzw = self.drone.data.root_link_quat_w.torch
-        lin_vel_b = self.drone.data.root_link_lin_vel_b.torch
-        ang_vel_b = self.drone.data.root_link_ang_vel_b.torch
-
-        # 3. Inner 200 Hz PX4 rate PID -> 4-motor X-frame mixer -> saturation & first-order motor lag
-        f_collective_n = self.propulsion.collective_thrust_to_newtons(thrust_cmd)
-        tau_req = self.rate_controller.step(omega_cmd_flu, ang_vel_b, dt=self.physics_dt)
-
-        f_motors_raw = self.mixer.allocate(f_collective_n, tau_req)
-        f_motors_clamped = self.propulsion.clamp_motor_thrusts(f_motors_raw)
-        _, tau_achieved_clamped = self.mixer.forces_to_wrench(f_motors_clamped)
-        self.rate_controller.apply_anti_windup(tau_achieved_clamped)
-
-        f_motors_actual = self.propulsion.compute_motor_dynamics(f_motors_raw, dt=self.physics_dt)
-        f_thrust_actual, tau_actual = self.mixer.forces_to_wrench(f_motors_actual)
-
-        # 4. Aerodynamics: Cheeseman-Bennett ground effect, FLU body drag, and OU turbulent wind
-        local_z = pos_w[:, 2] - self.scene.env_origins[:, 2]
-        ge_factor = self.aero.compute_ground_effect_factor(local_z)
-        f_thrust_ge = f_thrust_actual * ge_factor
-        drag_b = self.aero.compute_body_drag(lin_vel_b)
-        wind_w = self.aero.step_wind(dt=self.physics_dt)
-        wind_b = quat_apply_inverse_xyzw(quat_xyzw, wind_w)
-
-        # 5. Apply combined FLU wrench on base_link at airframe origin (-com_offset relative to CoM).
-        #    Thrust & body drag induce physical CoM-offset torque; wind acts purely at CoM, so we
-        #    cancel the (-com_offset) x wind_b lever torque.
-        forces_b = torch.stack(
-            [
-                drag_b[:, 0] + wind_b[:, 0],
-                drag_b[:, 1] + wind_b[:, 1],
-                f_thrust_ge + drag_b[:, 2] + wind_b[:, 2],
-            ],
-            dim=-1,
+        self._substep_counter += 1
+        q_wxyz, pos_local, vel_w, vel_b, omega_true = self._read_sim_state()
+        s = 1.0 if self.cfg.eval_mode else self._current_dr_scale()
+        omega_meas = self.obs_adapter.sample_gyro(
+            omega_true, dt=self.phys_dt, generator=self._noise_gen, dr_scale=s
         )
-        torques_b = tau_actual - torch.cross(-self.com_offset, wind_b, dim=-1)
 
-        self.drone.permanent_wrench_composer.set_forces_and_torques_index(
-            forces=forces_b.unsqueeze(1),
-            torques=torques_b.unsqueeze(1),
-            positions=-self.com_offset.unsqueeze(1),
-            body_ids=self._body_ids,
-            is_global=False,
+        # Bench-mode shared altitude hold so pure rotational tests stay airborne under +/-15% mass
+        bench_t = None
+        if bool(self.ref_gen.is_bench.any()):
+            e_z = self._bench_z_ref - pos_local[:, 2]
+            i_lim = 0.50 * self.t_nom
+            self._bench_alt_int.copy_(
+                torch.where(
+                    self.ref_gen.is_bench,
+                    torch.clamp(self._bench_alt_int + 2.5 * e_z * self.phys_dt, -i_lim, i_lim),
+                    self._bench_alt_int,
+                )
+            )
+            t_v = self.t_nom + 8.0 * e_z - 5.0 * vel_w[:, 2] + self._bench_alt_int
+            R_wb = rot_matrix_from_quat_wxyz(q_wxyz)
+            cos_t = torch.clamp(R_wb[:, 2, 2], min=0.35)
+            bench_t = torch.clamp(t_v / cos_t, min=0.20 * self.t_nom, max=0.85 * self.t_max_nom)
+
+        wrench = self.fc.step_substep(
+            q_wb_wxyz=q_wxyz,
+            vel_body_true=vel_b,
+            omega_true=omega_true,
+            omega_meas=omega_meas,
+            ext_force_world=self.ext_force_world,
+            ext_torque_body=self.ext_torque_body,
+            bench_thrust_override=bench_t,
+            is_bench=self.ref_gen.is_bench,
         )
+        torque_w = wrench.torque_world
+        if self._torque_scale_fallback:
+            torque_w = rotate_body_to_world(q_wxyz, wrench.torque_body / self.inertia_scale.clamp(min=0.2))
+
+        self._ext_force_buf[:, 0, :].copy_(wrench.force_world)
+        self._ext_torque_buf[:, 0, :].copy_(torque_w)
+        self.drone.set_external_force_and_torque(
+            self._ext_force_buf, self._ext_torque_buf, body_ids=[0], is_global=True
+        )
+        self._substep_motor_sat_sum.add_(wrench.motor_saturated.float())
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        # Advance procedural moving targets and static mid-episode waypoint switches once per RL step
-        self._update_targets()
+        self.last_motor_sat_frac.copy_(self._substep_motor_sat_sum / max(self._substep_counter, 1))
+        q_wxyz, pos_local, vel_w, vel_b, omega_true = self._read_sim_state()
+        R_wb = rot_matrix_from_quat_wxyz(q_wxyz)
+        tm = self.h_cfg.timing
 
-        pos_w = self.drone.data.root_link_pos_w.torch
-        quat_xyzw = self.drone.data.root_link_quat_w.torch
-        local_pos = pos_w - self.scene.env_origins
+        non_finite = (
+            (~torch.isfinite(q_wxyz).all(dim=-1))
+            | (~torch.isfinite(pos_local).all(dim=-1))
+            | (~torch.isfinite(vel_w).all(dim=-1))
+            | (~torch.isfinite(omega_true).all(dim=-1))
+        )
+        over_rate = torch.max(torch.abs(omega_true), dim=-1).values > self._diverge_rad
+        self._diverge_steps.copy_(
+            torch.where(over_rate, self._diverge_steps + 1, torch.zeros_like(self._diverge_steps))
+        )
+        diverged = self._diverge_steps >= self._diverge_limit
+        low_z = pos_local[:, 2] < tm.min_z_m
+        high_z = pos_local[:, 2] > tm.max_z_m
 
-        # Non-finite safety guard
-        nonfinite = ~(torch.isfinite(local_pos).all(dim=-1) & torch.isfinite(quat_xyzw).all(dim=-1))
+        # Relative XY bound (generous in bench mode for +/-50 deg/s steps)
+        d_origin = torch.linalg.norm(pos_local[:, :2], dim=-1)
+        d_target = torch.linalg.norm(pos_local[:, :2] - self.ref_gen.pos_ref[:, :2], dim=-1)
+        xy_limit = torch.where(self.ref_gen.is_bench, torch.full_like(d_origin, 200.0), torch.full_like(d_origin, tm.max_xy_m))
+        xy_oob = torch.minimum(d_origin, d_target) > xy_limit
 
-        # Ground contact: local z < min_height (0.15 m)
-        ground_contact = local_pos[:, 2] < self.cfg.min_height
+        # Tilt safety bound (70 deg in flight, 85 deg in bench)
+        min_cos = torch.where(
+            self.ref_gen.is_bench,
+            torch.full_like(d_origin, math.cos(85.0 * DEG2RAD)),
+            torch.full_like(d_origin, self._min_cos_tilt),
+        )
+        bad_tilt = R_wb[:, 2, 2] < min_cos
 
-        # Arena exit: horizontal radius > arena_radius (12 m) or ceiling > arena_z_max (8 m)
-        horiz_dist = torch.linalg.norm(local_pos[:, :2], dim=-1)
-        arena_exit = (horiz_dist > self.cfg.arena_radius) | (local_pos[:, 2] > self.cfg.arena_z_max)
+        code = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        code = torch.where(xy_oob, torch.full_like(code, 3), code)
+        code = torch.where(high_z, torch.full_like(code, 2), code)
+        code = torch.where(low_z, torch.full_like(code, 1), code)
+        code = torch.where(bad_tilt, torch.full_like(code, 4), code)
+        code = torch.where(diverged, torch.full_like(code, 5), code)
+        code = torch.where(non_finite, torch.full_like(code, 6), code)
+        self.last_failure_code.copy_(code)
 
-        # Flip termination: tilt > max_tilt_deg (85 deg)
-        # For unit XYZW quat, body +Z dot world +Z = 1 - 2*(qx^2 + qy^2) = -projected_gravity_b[:, 2]
-        g_b = projected_gravity_from_quat_xyzw(quat_xyzw)
-        cos_tilt = torch.clamp(-g_b[:, 2], min=-1.0, max=1.0)
-        tilt_rad = torch.acos(cos_tilt)
-        flipped = tilt_rad > self._max_tilt_rad
+        terminated = non_finite | diverged | bad_tilt | low_z | high_z | xy_oob
+        truncated = self.episode_length_buf >= self.max_episode_length
 
-        self._term_ground = ground_contact
-        self._term_arena = arena_exit
-        self._term_flip = flipped
-        self._term_nonfinite = nonfinite
-        self.extras["termination_causes"] = {
-            "ground_contact": ground_contact,
-            "arena_exit": arena_exit,
-            "flip": flipped,
-            "nonfinite": nonfinite,
+        self.last_telemetry = {
+            "time_s": (self.episode_length_buf.float() - 1.0) * self.policy_dt,
+            "pos_local": pos_local.clone(),
+            "pos_ref": self.ref_gen.pos_ref.clone(),
+            "vel_w": vel_w.clone(),
+            "vel_ref": self.ref_gen.vel_ref.clone(),
+            "omega_ref": self._omega_ref_active.clone(),
+            "omega_true": omega_true.clone(),
+            "action_issued": self.fc.action_issued.clone(),
+            "ctbr_exec": self.fc.ctbr_exec.clone(),
+            "ext_force_w": self.ext_force_world.clone(),
+            "ext_torque_b": self.ext_torque_body.clone(),
+            "motor_sat_frac": self.last_motor_sat_frac.clone(),
+            "failure_code": code.clone(),
+            "terminated": terminated.clone(),
+            "truncated": truncated.clone(),
         }
-
-        terminated = nonfinite | ground_contact | arena_exit | flipped
-        time_out = self.episode_length_buf >= self.max_episode_length
-        return terminated, time_out
+        return terminated, truncated
 
     def _get_rewards(self) -> torch.Tensor:
-        pos_w = self.drone.data.root_link_pos_w.torch
-        quat_xyzw = self.drone.data.root_link_quat_w.torch
-        lin_vel_w = self.drone.data.root_link_lin_vel_w.torch
-        ang_vel_b = self.drone.data.root_link_ang_vel_b.torch
+        _, pos_local, vel_w, _, omega_true = self._read_sim_state()
+        rw = self.h_cfg.reward
 
-        # Position error (m)
-        pos_err = torch.linalg.norm(self.target_pos_w - pos_w, dim=-1)
-        pos_coarse = torch.exp(-pos_err / self.cfg.rew_pos_coarse_sigma)
-        pos_fine = torch.exp(-pos_err / self.cfg.rew_pos_fine_sigma)
-
-        # Continuous dual-regime yaw error shaping (strong at +-pi and sharp near 0)
-        drone_yaw = yaw_from_quat_xyzw(quat_xyzw)
-        dpsi = wrap_angle_pi(self.target_yaw - drone_yaw)
-        abs_dpsi = torch.abs(dpsi)
-        yaw_term = 0.5 * (1.0 - abs_dpsi / math.pi) + 0.5 * torch.exp(-(dpsi * dpsi) / 0.25)
-
-        # Proximity-gated velocity tracking (matches moving target vel & damps static hover)
-        vel_err = torch.linalg.norm(lin_vel_w - self.target_vel_w, dim=-1)
-        vel_track = torch.exp(-pos_err / 1.0) * torch.exp(-vel_err / 0.8)
-
-        # Soft tilt penalty above soft_tilt_deg (45 deg)
-        g_b = projected_gravity_from_quat_xyzw(quat_xyzw)
-        cos_tilt = torch.clamp(-g_b[:, 2], min=-1.0, max=1.0)
-        tilt_rad = torch.acos(cos_tilt)
-        tilt_excess = torch.clamp(tilt_rad - self._soft_tilt_rad, min=0.0)
-        tilt_soft = tilt_excess + 2.0 * tilt_excess * tilt_excess
-
-        # CAPS-style action smoothness, 2nd-order jerk, rate-command magnitude, uncapped rail hinge,
-        # unbiased lower-thrust floor hinge (< 0.05), and body-rate regularization
-        action_delta = self._raw_action - self._prev_raw_action
-        action_delta_weighted = (
-            torch.sum(action_delta[:, :3] ** 2, dim=-1)
-            + self.cfg.rew_thrust_smooth_mult * (action_delta[:, 3] ** 2)
+        # 1. Multi-scale body-rate tracking (active in ALL modes)
+        err_w = self._omega_ref_active - omega_true
+        e_rms = torch.sqrt(torch.mean(err_w * err_w, dim=-1).clamp(min=1.0e-12))
+        r_rate_pos = (
+            rw.w_rate_fine * torch.exp(-((e_rms / (rw.s_rate_fine_deg_s * DEG2RAD)) ** 2))
+            + rw.w_rate_coarse * torch.exp(-((e_rms / (rw.s_rate_coarse_deg_s * DEG2RAD)) ** 2))
         )
-        action_jerk = self._raw_action - 2.0 * self._prev_raw_action + self._prev2_raw_action
-        action_jerk_sq = torch.sum(action_jerk ** 2, dim=-1)
-        action_mag_sq = torch.sum(self._raw_action[:, :3] ** 2, dim=-1)
-        rail_excess = torch.clamp(torch.abs(self._raw_action[:, :3]) - 0.80, min=0.0)
-        action_rail_sq = torch.sum(rail_excess ** 2, dim=-1)
-        thrust_low = torch.clamp(1.0 - self._cmd_ctbr[:, 3] / 0.05, min=0.0)
-        thrust_floor_sq = thrust_low * thrust_low
-        rate_reg = ang_vel_b[:, 0] ** 2 + ang_vel_b[:, 1] ** 2 + 0.15 * (ang_vel_b[:, 2] ** 2)
+        r_rate = r_rate_pos - rw.w_rate_lin * e_rms
 
-        dt_rl = float(self.step_dt)
-        r_alive = torch.full((self.num_envs,), self.cfg.rew_alive * dt_rl, dtype=torch.float32, device=self.device)
-        r_pos_coarse = (self.cfg.rew_pos_coarse * dt_rl) * pos_coarse
-        r_pos_fine = (self.cfg.rew_pos_fine * dt_rl) * pos_fine
-        r_yaw = (self.cfg.rew_yaw * dt_rl) * yaw_term
-        r_vel_track = (self.cfg.rew_vel_track * dt_rl) * vel_track
-        r_tilt_soft = (self.cfg.rew_tilt_soft * dt_rl) * tilt_soft
-        r_action_smooth = (self.cfg.rew_action_smooth * dt_rl) * action_delta_weighted
-        r_action_jerk = (self.cfg.rew_action_jerk * dt_rl) * action_jerk_sq
-        r_action_mag = (self.cfg.rew_action_mag * dt_rl) * action_mag_sq
-        r_action_rail = (self.cfg.rew_rail_hinge * dt_rl) * action_rail_sq
-        r_thrust_dev = (self.cfg.rew_thrust_dev * dt_rl) * thrust_floor_sq
-        r_rate_reg = (self.cfg.rew_rate_reg * dt_rl) * rate_reg
-        r_crash = self.cfg.rew_crash * self.reset_terminated.float()
-
-        total_reward = (
-            r_alive
-            + r_pos_coarse
-            + r_pos_fine
-            + r_yaw
-            + r_vel_track
-            + r_tilt_soft
-            + r_action_smooth
-            + r_action_jerk
-            + r_action_mag
-            + r_action_rail
-            + r_thrust_dev
-            + r_rate_reg
-            + r_crash
+        # 2. Flight-mode multi-scale vertical thrust alignment + hover settling
+        #    (In bench mode, grant value-scale-matched rate bonus so Critic V(s) stays unimodal!)
+        flight_f = (~self.ref_gen.is_bench).float()
+        e_z = torch.abs(self.ref_gen.pos_ref[:, 2] - pos_local[:, 2])
+        d_pos = torch.linalg.norm(self.ref_gen.pos_ref - pos_local, dim=-1)
+        d_vel = torch.linalg.norm(self.ref_gen.vel_ref - vel_w, dim=-1)
+        r_flight_pos = (
+            rw.w_z_fine * torch.exp(-((e_z / rw.s_z_fine_m) ** 2))
+            + rw.w_z_coarse * torch.exp(-((e_z / rw.s_z_coarse_m) ** 2))
+            - rw.w_z_lin * e_z
+            + rw.w_pos_coarse * torch.exp(-((d_pos / rw.s_pos_coarse_m) ** 2))
+            + rw.w_hover_settle
+            * torch.exp(-((d_pos / rw.s_settle_pos_m) ** 2))
+            * torch.exp(-((d_vel / rw.s_settle_vel_m_s) ** 2))
         )
-        total_reward = torch.nan_to_num(total_reward, nan=self.cfg.rew_crash, posinf=1.0, neginf=self.cfg.rew_crash)
+        r_bench_equiv = 1.50 * r_rate
+        r_pos_settle = flight_f * r_flight_pos + (1.0 - flight_f) * r_bench_equiv
 
-        # Accumulate diagnostics
-        yaw_err_deg = torch.rad2deg(abs_dpsi)
-        self._last_pos_err = pos_err.detach()
-        self._last_yaw_err_deg = yaw_err_deg.detach()
-
-        self._episode_sums["alive"] += r_alive
-        self._episode_sums["pos_coarse"] += r_pos_coarse
-        self._episode_sums["pos_fine"] += r_pos_fine
-        self._episode_sums["yaw"] += r_yaw
-        self._episode_sums["vel_track"] += r_vel_track
-        self._episode_sums["tilt_soft"] += r_tilt_soft
-        self._episode_sums["action_smooth"] += r_action_smooth
-        self._episode_sums["action_jerk"] += r_action_jerk
-        self._episode_sums["action_mag"] += r_action_mag
-        self._episode_sums["action_rail"] += r_action_rail
-        self._episode_sums["thrust_dev"] += r_thrust_dev
-        self._episode_sums["rate_reg"] += r_rate_reg
-        self._episode_sums["crash"] += r_crash
-        self._episode_sums["pos_error_m"] += pos_err
-        self._episode_sums["yaw_error_deg"] += yaw_err_deg
-
-        return total_reward
-
-    def _reset_envs_from_buffer(self) -> torch.Tensor | None:
-        reset_env_ids = super()._reset_envs_from_buffer()
-        if self.cfg.compute_final_obs and reset_env_ids is not None and len(reset_env_ids) > 0:
-            self._final_obs_just_captured = True
-        return reset_env_ids
-
-    def _reset_idx(self, env_ids: Sequence[int] | torch.Tensor) -> None:
-        ids = self._resolve_env_ids(env_ids)
-        n = len(ids)
-        if n == 0:
-            return
-
-        # 1. Log completed episode metrics before zeroing buffers
-        if self.common_step_counter > 0:
-            ep_lens = torch.clamp(self.episode_length_buf[ids].float(), min=1.0)
-            log_dict: dict[str, float] = {}
-            for key in (
-                "alive",
-                "pos_coarse",
-                "pos_fine",
-                "yaw",
-                "vel_track",
-                "tilt_soft",
-                "action_smooth",
-                "action_jerk",
-                "action_mag",
-                "action_rail",
-                "thrust_dev",
-                "rate_reg",
-                "crash",
-            ):
-                log_dict[f"Episode_Reward/{key}"] = float(self._episode_sums[key][ids].mean().item())
-            log_dict["Episode_Termination/timeout"] = float(self.reset_time_outs[ids].float().mean().item())
-            log_dict["Episode_Termination/ground_contact"] = float(self._term_ground[ids].float().mean().item())
-            log_dict["Episode_Termination/arena_exit"] = float(self._term_arena[ids].float().mean().item())
-            log_dict["Episode_Termination/flip"] = float(self._term_flip[ids].float().mean().item())
-            log_dict["Metrics/pos_error_m"] = float((self._episode_sums["pos_error_m"][ids] / ep_lens).mean().item())
-            log_dict["Metrics/final_pos_error_m"] = float(self._last_pos_err[ids].mean().item())
-            log_dict["Metrics/yaw_error_deg"] = float(
-                (self._episode_sums["yaw_error_deg"][ids] / ep_lens).mean().item()
-            )
-            log_dict["Metrics/dr_scale"] = self.dr_scale
-            self.extras["log"] = log_dict
-
-        for buf in self._episode_sums.values():
-            buf[ids] = 0.0
-
-        # 2. Base DirectRLEnv reset (scene reset + zero episode_length_buf)
-        super()._reset_idx(ids)
-        self.drone.permanent_wrench_composer.reset(ids)
-
-        # 3. Sample & apply domain randomization parameters (blended by dr_scale)
-        self._randomize_domain_params(ids)
-
-        # 4. Sample new 4-DoF target (static waypoint or 3D smooth moving trajectory)
-        self._sample_targets(ids)
-
-        # 5. Sample initial drone pose & velocity perturbations relative to initial target
-        target_local_0 = self.target_pos_w[ids] - self.scene.env_origins[ids]
-        xy_span = torch.where(
-            self._is_moving_target[ids],
-            torch.full((n,), min(self.cfg.init_xy_range, 0.6), device=self.device),
-            torch.full((n,), self.cfg.init_xy_range, device=self.device),
-        ).unsqueeze(-1)
-        dxy = (torch.rand((n, 2), device=self.device) * 2.0 - 1.0) * xy_span
-        dz = (torch.rand((n, 1), device=self.device) * 2.0 - 1.0) * self.cfg.init_z_range
-
-        init_local_pos = target_local_0 + torch.cat([dxy, dz], dim=-1)
-        init_local_pos[:, 2] = torch.clamp(init_local_pos[:, 2], min=0.85, max=self.cfg.arena_z_max - 1.0)
-        init_pos_w = init_local_pos + self.scene.env_origins[ids]
-
-        tilt_rad = math.radians(self.cfg.init_tilt_deg)
-        roll = (torch.rand(n, device=self.device) * 2.0 - 1.0) * tilt_rad
-        pitch = (torch.rand(n, device=self.device) * 2.0 - 1.0) * tilt_rad
-        yaw = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.pi
-        init_quat_xyzw = quat_from_euler_xyz_xyzw(roll, pitch, yaw)
-
-        v_xy_max = self.cfg.init_lin_vel_max
-        v_z_max = 0.67 * self.cfg.init_lin_vel_max
-        init_lin_vel_w = torch.stack(
-            [
-                (torch.rand(n, device=self.device) * 2.0 - 1.0) * v_xy_max,
-                (torch.rand(n, device=self.device) * 2.0 - 1.0) * v_xy_max,
-                (torch.rand(n, device=self.device) * 2.0 - 1.0) * v_z_max,
-            ],
-            dim=-1,
+        # 3. Smoothness, angular acceleration, motor saturation, safety
+        valid_diff = self._has_prev_step.float()
+        da = self._curr_action - self._prev_action
+        r_smooth = -rw.w_action_smooth * torch.mean(da * da, dim=-1) * valid_diff - rw.w_action_mag * torch.mean(
+            self._curr_action * self._curr_action, dim=-1
         )
-        w_max = self.cfg.init_ang_vel_max
-        init_omega_b = (torch.rand((n, 3), device=self.device) * 2.0 - 1.0) * w_max
-        init_ang_vel_w = quat_apply_xyzw(init_quat_xyzw, init_omega_b)
+        ang_acc = (omega_true - self._prev_omega_true) / self.policy_dt
+        r_acc = -rw.w_ang_acc * torch.mean((ang_acc / (rw.s_ang_acc_deg_s2 * DEG2RAD)) ** 2, dim=-1) * valid_diff
+        r_sat = -rw.w_motor_sat * self.last_motor_sat_frac
+        r_alive = torch.full_like(r_rate, rw.r_alive)
+        r_crash = -rw.early_termination_penalty * self.reset_terminated.float()
 
-        root_pose = torch.cat([init_pos_w, init_quat_xyzw], dim=-1)
-        root_vel = torch.cat([init_lin_vel_w, init_ang_vel_w], dim=-1)
-        self.drone.write_root_link_pose_to_sim_index(root_pose=root_pose, env_ids=ids)
-        self.drone.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=ids)
+        self._has_prev_step.fill_(True)
+        total = torch.nan_to_num(
+            r_rate + r_pos_settle + r_smooth + r_acc + r_sat + r_alive + r_crash,
+            nan=-rw.early_termination_penalty,
+            posinf=5.0,
+            neginf=-20.0,
+        )
 
-        # 6. Reset internal dynamics states (fixed nominal motor hover, zero D-kick, clean delay buffer)
-        self.propulsion.reset(env_ids=ids)
-        self.rate_controller.reset(env_ids=ids, init_omega_b=init_omega_b)
-        self.aero.reset(env_ids=ids, sample_stationary=self.cfg.enable_wind)
+        self._ep_sums["rate"] += r_rate
+        self._ep_sums["pos_settle"] += r_pos_settle
+        self._ep_sums["smooth"] += r_smooth
+        self._ep_sums["ang_acc"] += r_acc
+        self._ep_sums["motor_sat"] += r_sat
+        self._ep_sums["alive"] += r_alive
+        self._ep_sums["crash"] += r_crash
+        self._ep_sums["total"] += total
 
-        self._action_delay_buffer[ids] = self._nominal_hover_ctbr.view(1, 1, 4)
-        self._cmd_ctbr[ids] = self._nominal_hover_ctbr
-        self._last_ctbr[ids] = self._nominal_hover_ctbr
-        self._raw_action[ids] = self._nominal_hover_raw
-        self._prev_raw_action[ids] = self._nominal_hover_raw
-        self._prev2_raw_action[ids] = self._nominal_hover_raw
-        self._just_reset[ids] = True
+        # Accumulate physical tracking errors (hover position error recorded explicitly for TensorBoard)
+        is_hover_f = (self.ref_gen.mode == MODE_HOVER_DIST).float()
+        self._ep_steps += 1.0
+        self._ep_rate_err_sum += e_rms * RAD2DEG
+        self._ep_flight_steps += flight_f
+        self._ep_flight_pos_err_sum += d_pos * flight_f
+        self._ep_flight_z_err_sum += e_z * flight_f
+        self._ep_hover_steps += is_hover_f
+        self._ep_hover_pos_err_sum += d_pos * is_hover_f
+        self._ep_hover_z_err_sum += e_z * is_hover_f
+        return total
 
-        # 7. Flush PhysX kinematics so base_link (body_id=1) orientation is synced before next step/obs
-        self.scene.write_data_to_sim()
-        self.sim.forward()
+    def _get_observations(self) -> dict[str, torch.Tensor]:
+        q_wxyz, pos_local, vel_w, vel_b, omega_true = self._read_sim_state()
+        if bool(self._just_reset.any()):
+            q_wxyz = torch.where(self._just_reset.unsqueeze(-1), self._reset_q_wxyz, q_wxyz)
+            pos_local = torch.where(self._just_reset.unsqueeze(-1), self._reset_pos_local, pos_local)
+            vel_w = torch.where(self._just_reset.unsqueeze(-1), torch.zeros_like(vel_w), vel_w)
+            vel_b = torch.where(self._just_reset.unsqueeze(-1), torch.zeros_like(vel_b), vel_b)
+            omega_true = torch.where(self._just_reset.unsqueeze(-1), torch.zeros_like(omega_true), omega_true)
 
-    def _get_observations(self) -> VecEnvObs:
-        # Handle Call 2 inside step() when compute_final_obs=True already shifted & captured Call 1
-        if self._final_obs_just_captured:
-            self._final_obs_just_captured = False
-            reset_ids = self._just_reset.nonzero(as_tuple=False).squeeze(-1)
-            if len(reset_ids) > 0:
-                frame_clean, frame_policy, critic_reset = self._build_current_frames_and_critic(env_ids=reset_ids)
-                self._obs_history_clean[reset_ids] = frame_clean.unsqueeze(1).expand(-1, OBS_HISTORY_LEN, -1)
-                self._obs_history_policy[reset_ids] = frame_policy.unsqueeze(1).expand(-1, OBS_HISTORY_LEN, -1)
-                self._just_reset[reset_ids] = False
-                if isinstance(getattr(self, "obs_buf", None), dict):
-                    pol = self._obs_history_policy.reshape(self.num_envs, POLICY_OBS_DIM).clone()
-                    crit = self.obs_buf["critic"].clone()
-                    crit[reset_ids] = critic_reset
-                    return {"policy": pol, "critic": crit}
-            return {
-                "policy": self._obs_history_policy.reshape(self.num_envs, POLICY_OBS_DIM).clone(),
-                "critic": self._assemble_critic_obs(),
-            }
-
-        # Shift 4-frame history stack at most once per RL step
-        if self._pending_history_shift:
-            self._obs_history_policy[:, :-1, :] = self._obs_history_policy[:, 1:, :].clone()
-            self._obs_history_clean[:, :-1, :] = self._obs_history_clean[:, 1:, :].clone()
-            self._pending_history_shift = False
-
-        frame_clean, frame_policy = self._compute_current_18d_frames()
-
-        # Envs that were just reset (or at step 0 before first step) fill all 4 history slots with o_0
-        fill_all = self._just_reset | (self.episode_length_buf == 0)
-        if torch.any(fill_all):
-            fill_ids = fill_all.nonzero(as_tuple=False).squeeze(-1)
-            self._obs_history_clean[fill_ids] = frame_clean[fill_ids].unsqueeze(1).expand(-1, OBS_HISTORY_LEN, -1)
-            self._obs_history_policy[fill_ids] = frame_policy[fill_ids].unsqueeze(1).expand(-1, OBS_HISTORY_LEN, -1)
-            keep_ids = (~fill_all).nonzero(as_tuple=False).squeeze(-1)
-            if len(keep_ids) > 0:
-                self._obs_history_clean[keep_ids, -1, :] = frame_clean[keep_ids]
-                self._obs_history_policy[keep_ids, -1, :] = frame_policy[keep_ids]
-        else:
-            self._obs_history_clean[:, -1, :] = frame_clean
-            self._obs_history_policy[:, -1, :] = frame_policy
-
+        # Advance references & disturbances for continuing envs
+        cont_ids = (~self._just_reset).nonzero(as_tuple=False).flatten()
+        if cont_ids.numel() > 0:
+            if self.cfg.eval_mode and self._eval_pos_ref is not None:
+                st = self.episode_length_buf[cont_ids].long().clamp(0, self.h_cfg.episode_steps - 1)
+                self.ref_gen.pos_ref[cont_ids] = self._eval_pos_ref[cont_ids, st]
+                self.ref_gen.vel_ref[cont_ids] = self._eval_vel_ref[cont_ids, st]
+                self.ref_gen.acc_ref[cont_ids] = self._eval_acc_ref[cont_ids, st]
+                self.ref_gen.yaw_ref[cont_ids] = self._eval_yaw_ref[cont_ids, st]
+                self.ref_gen.bench_omega_ref[cont_ids] = self._eval_bench_omega[cont_ids, st]
+            else:
+                self.ref_gen.step_update(cont_ids, current_pos=pos_local, q_wb_wxyz=q_wxyz)
+                self.outer_loop.reset_integral_on_waypoint_switch(self.ref_gen.switched_this_step)
+            self._update_disturbances_for_step(cont_ids)
         self._just_reset.zero_()
 
-        policy_obs = self._obs_history_policy.reshape(self.num_envs, POLICY_OBS_DIM).clone()
-        critic_obs = self._assemble_critic_obs()
-        return {"policy": policy_obs, "critic": critic_obs}
-
-    # ------------------------------------------------------------------
-    # Observation & Privileged State Construction Helpers
-    # ------------------------------------------------------------------
-
-    def _compute_current_18d_frames(
-        self, env_ids: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute clean and (optionally) sensor-noised 18D SE(2)-invariant FLU frames."""
-        if env_ids is None:
-            pos_w = self.drone.data.root_link_pos_w.torch
-            quat_xyzw = self.drone.data.root_link_quat_w.torch
-            lin_vel_b = self.drone.data.root_link_lin_vel_b.torch
-            ang_vel_b = self.drone.data.root_link_ang_vel_b.torch
-            target_pos_w = self.target_pos_w
-            target_yaw = self.target_yaw
-            last_ctbr = self._last_ctbr
-        else:
-            pos_w = self.drone.data.root_link_pos_w.torch[env_ids]
-            quat_xyzw = self.drone.data.root_link_quat_w.torch[env_ids]
-            lin_vel_b = self.drone.data.root_link_lin_vel_b.torch[env_ids]
-            ang_vel_b = self.drone.data.root_link_ang_vel_b.torch[env_ids]
-            target_pos_w = self.target_pos_w[env_ids]
-            target_yaw = self.target_yaw[env_ids]
-            last_ctbr = self._last_ctbr[env_ids]
-
-        # [0..3) projected_gravity_b
-        proj_grav_b = projected_gravity_from_quat_xyzw(quat_xyzw)
-
-        # [9..12) carrot-clipped rel_pos_err_b (R_max = 5.0 m), zero-norm safe
-        dp_w = target_pos_w - pos_w
-        dp_b = quat_apply_inverse_xyzw(quat_xyzw, dp_w)
-        dp_norm = torch.linalg.norm(dp_b, dim=-1, keepdim=True)
-        r_max = self.cfg.carrot_radius_m
-        scale = torch.where(
-            dp_norm > r_max,
-            r_max / torch.clamp(dp_norm, min=1e-8),
-            torch.ones_like(dp_norm),
+        # Sample EKF2 noisy pose/vel -> run outer SE(3) loop -> produce (T_ref, omega_ref)
+        s = 1.0 if self.cfg.eval_mode else self._current_dr_scale()
+        q_meas, pos_meas, vel_w_meas = self.obs_adapter.sample_pose_and_vel_measurements(
+            q_true_wxyz=q_wxyz,
+            pos_local_true=pos_local,
+            vel_world_true=vel_w,
+            generator=self._noise_gen,
+            dr_scale=s,
         )
-        rel_pos_err_b = dp_b * scale
-
-        # [12..14) [cos(dpsi), sin(dpsi)]
-        drone_yaw = yaw_from_quat_xyzw(quat_xyzw)
-        yaw_cs = yaw_error_cos_sin(target_yaw, drone_yaw)
-
-        frame_clean = torch.cat(
-            [proj_grav_b, lin_vel_b, ang_vel_b, rel_pos_err_b, yaw_cs, last_ctbr],
-            dim=-1,
+        t_out, w_out = self.outer_loop.compute(
+            pos_local_meas=pos_meas,
+            vel_world_meas=vel_w_meas,
+            q_wb_meas_wxyz=q_meas,
+            pos_ref=self.ref_gen.pos_ref,
+            vel_ref=self.ref_gen.vel_ref,
+            acc_ref=self.ref_gen.acc_ref,
+            yaw_ref=self.ref_gen.yaw_ref,
+            active_mask=~self.ref_gen.is_bench,
         )
-        frame_clean = torch.nan_to_num(frame_clean, nan=0.0, posinf=100.0, neginf=-100.0)
+        is_b = self.ref_gen.is_bench
+        self.thrust_ref.copy_(torch.where(is_b, torch.full_like(t_out, self.t_nom), t_out))
+        self.omega_ref.copy_(torch.where(is_b.unsqueeze(-1), self.ref_gen.bench_omega_ref, w_out))
 
-        if not self.cfg.enable_obs_noise:
-            return frame_clean, frame_clean.clone()
-
-        # Sensor noise ONLY on new frame indices [0..14); last_action [14..18) stays exact; critic stays noise-free.
-        # Active immediately at step 0 (floor 0.25 if dr_scale_min==0) so full mode always exercises noisy actor.
-        noise_scale = max(self.dr_scale, 0.25)
-        ns = self.cfg.obs_noise_std
-
-        g_noisy = proj_grav_b + torch.randn_like(proj_grav_b) * (ns.projected_gravity * noise_scale)
-        v_noisy = lin_vel_b + torch.randn_like(lin_vel_b) * (ns.lin_vel * noise_scale)
-        w_noisy = ang_vel_b + torch.randn_like(ang_vel_b) * (ns.ang_vel * noise_scale)
-        p_noisy = rel_pos_err_b + torch.randn_like(rel_pos_err_b) * (ns.rel_pos_err * noise_scale)
-
-        dpsi_clean = wrap_angle_pi(target_yaw - drone_yaw)
-        dpsi_noisy = dpsi_clean + torch.randn_like(dpsi_clean) * (ns.yaw_rad * noise_scale)
-        yaw_cs_noisy = torch.stack([torch.cos(dpsi_noisy), torch.sin(dpsi_noisy)], dim=-1)
-
-        frame_policy = torch.cat(
-            [g_noisy, v_noisy, w_noisy, p_noisy, yaw_cs_noisy, last_ctbr],
-            dim=-1,
+        return self.obs_adapter.build_observations(
+            omega_true=omega_true,
+            v_body_true=vel_b,
+            pos_local_true=pos_local,
+            pos_ref=self.ref_gen.pos_ref,
+            omega_ref=self.omega_ref,
+            thrust_ref=self.thrust_ref,
+            is_bench=is_b,
+            action_exec=self.fc.action_exec,
+            ext_force_world=self.ext_force_world,
+            ext_torque_body=self.ext_torque_body,
+            mass_scale=self.mass_scale,
+            inertia_scale=self.inertia_scale,
+            thrust_coeff=self.thrust_coeff,
+            com_offset=self.com_offset,
+            motor_tau=self.motor_tau,
+            delay_steps=self.delay_steps,
+            generator=self._noise_gen,
+            dr_scale=s,
         )
-        frame_policy = torch.nan_to_num(frame_policy, nan=0.0, posinf=100.0, neginf=-100.0)
-        return frame_clean, frame_policy
 
-    def _assemble_critic_obs(self, env_ids: torch.Tensor | None = None) -> torch.Tensor:
-        """Assemble 96D noise-free, SE(2) world-yaw-invariant privileged critic observation."""
-        if env_ids is None:
-            clean_hist = self._obs_history_clean.reshape(self.num_envs, POLICY_OBS_DIM)
-            pos_w = self.drone.data.root_link_pos_w.torch
-            quat_xyzw = self.drone.data.root_link_quat_w.torch
-            env_origins = self.scene.env_origins
-            target_pos_w = self.target_pos_w
-            target_vel_w = self.target_vel_w
-            mass_scale = self.mass_scale
-            inertia_scale = self.inertia_scale
-            thrust_gain = self.thrust_gain
-            com_offset = self.com_offset
-            motor_tau = self.motor_tau
-            action_delay_steps = self.action_delay_steps
-            wind_force_w = self.aero.wind_force_w
-            motor_thrusts = self.propulsion.motor_thrusts
-        else:
-            clean_hist = self._obs_history_clean[env_ids].reshape(len(env_ids), POLICY_OBS_DIM)
-            pos_w = self.drone.data.root_link_pos_w.torch[env_ids]
-            quat_xyzw = self.drone.data.root_link_quat_w.torch[env_ids]
-            env_origins = self.scene.env_origins[env_ids]
-            target_pos_w = self.target_pos_w[env_ids]
-            target_vel_w = self.target_vel_w[env_ids]
-            mass_scale = self.mass_scale[env_ids]
-            inertia_scale = self.inertia_scale[env_ids]
-            thrust_gain = self.thrust_gain[env_ids]
-            com_offset = self.com_offset[env_ids]
-            motor_tau = self.motor_tau[env_ids]
-            action_delay_steps = self.action_delay_steps[env_ids]
-            wind_force_w = self.aero.wind_force_w[env_ids]
-            motor_thrusts = self.propulsion.motor_thrusts[env_ids]
-
-        target_vel_b = quat_apply_inverse_xyzw(quat_xyzw, target_vel_w)
-        wind_force_b = quat_apply_inverse_xyzw(quat_xyzw, wind_force_w)
-        rel_pos_unclipped_b = quat_apply_inverse_xyzw(quat_xyzw, target_pos_w - pos_w)
-        local_z = (pos_w[:, 2] - env_origins[:, 2]).unsqueeze(-1)
-        g_b = projected_gravity_from_quat_xyzw(quat_xyzw)
-        cos_tilt = torch.clamp(-g_b[:, 2], min=-1.0, max=1.0)
-        sin_tilt = torch.sqrt(torch.clamp(1.0 - cos_tilt * cos_tilt, min=0.0))
-        tilt_cs = torch.stack([cos_tilt, sin_tilt], dim=-1)
-
-        # 72 + 3 + 1 + 1 + 1 + 3 + 1 + 1 + 3 + 4 + 3 + 1 + 2 = 96D
-        critic = torch.cat(
-            [
-                clean_hist,
-                target_vel_b,
-                mass_scale.unsqueeze(-1),
-                inertia_scale.unsqueeze(-1),
-                thrust_gain.unsqueeze(-1),
-                com_offset,
-                motor_tau.unsqueeze(-1),
-                (action_delay_steps.float() / float(MAX_ACTION_DELAY_STEPS)).unsqueeze(-1),
-                wind_force_b,
-                motor_thrusts,
-                rel_pos_unclipped_b,
-                local_z,
-                tilt_cs,
-            ],
-            dim=-1,
-        )
-        assert critic.shape[-1] == CRITIC_OBS_DIM
-        return torch.nan_to_num(critic, nan=0.0, posinf=100.0, neginf=-100.0)
-
-    def _build_current_frames_and_critic(
-        self, env_ids: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        frame_clean, frame_policy = self._compute_current_18d_frames(env_ids=env_ids)
-        # Temporarily populate clean history for env_ids so _assemble_critic_obs sees initial stack
-        self._obs_history_clean[env_ids] = frame_clean.unsqueeze(1).expand(-1, OBS_HISTORY_LEN, -1)
-        critic_obs = self._assemble_critic_obs(env_ids=env_ids)
-        return frame_clean, frame_policy, critic_obs
-
-    # ------------------------------------------------------------------
-    # Domain Randomization & Hybrid 4-DoF Target Generation Helpers
-    # ------------------------------------------------------------------
-
-    def _uniform(self, n: int, lo: float, hi: float) -> torch.Tensor:
-        if hi <= lo:
-            return torch.full((n,), lo, dtype=torch.float32, device=self.device)
-        return lo + (hi - lo) * torch.rand(n, dtype=torch.float32, device=self.device)
-
-    def _randomize_domain_params(self, ids: torch.Tensor) -> None:
-        n = len(ids)
-        s = self.dr_scale
-
-        if not self.cfg.enable_domain_randomization:
-            self.set_domain_params(
-                env_ids=ids,
-                mass_scale=torch.ones(n, dtype=torch.float32, device=self.device),
-                inertia_scale=torch.ones(n, dtype=torch.float32, device=self.device),
-                thrust_gain=torch.ones(n, dtype=torch.float32, device=self.device),
-                com_offset=torch.zeros((n, 3), dtype=torch.float32, device=self.device),
-                motor_tau=torch.full((n,), 0.030, dtype=torch.float32, device=self.device),
-                rate_gain_scale=torch.ones(n, dtype=torch.float32, device=self.device),
-                drag_scale=torch.ones(n, dtype=torch.float32, device=self.device),
-                wind_sigma=torch.zeros(n, dtype=torch.float32, device=self.device),
-                action_delay_steps=torch.full(
-                    (n,), int(self.cfg.baseline_action_delay_steps), dtype=torch.long, device=self.device
-                ),
+    def _apply_mass_inertia(self, env_ids: torch.Tensor) -> None:
+        try:
+            masses = self._t(self.drone.data.body_mass)
+            if self._mass_nominal is None:
+                self._mass_nominal = masses.clone()
+            self.drone.set_masses_index(
+                masses=self._mass_nominal[env_ids] * self.mass_scale[env_ids].unsqueeze(-1),
+                env_ids=env_ids,
             )
+        except Exception:
+            pass
+        try:
+            inertias = self._t(self.drone.data.body_inertia)
+            if self._inertia_nominal is None:
+                self._inertia_nominal = inertias.clone()
+            base_i = self._inertia_nominal[env_ids].clone()
+            base_i[:, :, 0] *= self.inertia_scale[env_ids, 0:1]
+            base_i[:, :, 4] *= self.inertia_scale[env_ids, 1:2]
+            base_i[:, :, 8] *= self.inertia_scale[env_ids, 2:3]
+            self.drone.set_inertias_index(inertias=base_i, env_ids=env_ids)
+            self._torque_scale_fallback = False
+        except Exception:
+            self._torque_scale_fallback = True
+
+    def _reset_idx(self, env_ids: torch.Tensor | None) -> None:
+        if env_ids is None or len(env_ids) == 0:
             return
+        env_ids = env_ids.to(device=self.device, dtype=torch.long)
 
-        # Blend each physical DR sample from nominal toward full sample by curriculum factor s
-        m_sample = self._uniform(n, *self.cfg.mass_range)
-        m_eff = self._nominal_total_mass_kg + s * (m_sample - self._nominal_total_mass_kg)
-        mass_scale = m_eff / self._nominal_total_mass_kg
+        extras: dict[str, Any] = {}
+        for k, buf in self._ep_sums.items():
+            extras[f"Episode_Reward/{k}"] = torch.mean(buf[env_ids]) / self.h_cfg.timing.episode_length_s
+            buf[env_ids] = 0.0
 
-        inertia_sample = self._uniform(n, *self.cfg.inertia_scale_range)
-        inertia_scale = 1.0 + s * (inertia_sample - 1.0)
-
-        thrust_sample = self._uniform(n, *self.cfg.thrust_gain_range)
-        thrust_gain = 1.0 + s * (thrust_sample - 1.0)
-
-        com_x = s * self._uniform(n, *self.cfg.com_offset_xy_range)
-        com_y = s * self._uniform(n, *self.cfg.com_offset_xy_range)
-        com_offset = torch.stack([com_x, com_y, torch.zeros(n, device=self.device)], dim=-1)
-
-        tau_sample = self._uniform(n, *self.cfg.motor_tau_range)
-        motor_tau = 0.030 + s * (tau_sample - 0.030)
-
-        rg_sample = self._uniform(n, *self.cfg.rate_gain_scale_range)
-        rate_gain_scale = 1.0 + s * (rg_sample - 1.0)
-
-        drag_sample = self._uniform(n, *self.cfg.drag_scale_range)
-        drag_scale = 1.0 + s * (drag_sample - 1.0)
-
-        if self.cfg.enable_wind:
-            wind_sigma = s * self._uniform(n, *self.cfg.wind_sigma_range)
+        # Physical error metrics logged to TensorBoard (hover pos/Z error, flight pos/Z error, rate error)
+        valid_ep = self._ep_steps[env_ids] > 0.5
+        if bool(valid_ep.any()):
+            v_ids = env_ids[valid_ep]
+            extras["Metrics/rate_err_deg_s"] = torch.mean(self._ep_rate_err_sum[v_ids] / self._ep_steps[v_ids])
         else:
-            wind_sigma = torch.zeros(n, dtype=torch.float32, device=self.device)
+            extras["Metrics/rate_err_deg_s"] = torch.tensor(0.0, device=self.device)
 
-        if self.cfg.enable_action_delay:
-            d_lo, d_hi = self.cfg.action_delay_steps_range
-            d_hi_eff = max(d_lo, int(round(d_lo + s * (d_hi - d_lo))))
-            action_delay = torch.randint(d_lo, d_hi_eff + 1, (n,), dtype=torch.long, device=self.device)
+        fl_ep = self._ep_flight_steps[env_ids] >= 200.0
+        if bool(fl_ep.any()):
+            f_ids = env_ids[fl_ep]
+            self._last_flight_pos_err = float(torch.mean(self._ep_flight_pos_err_sum[f_ids] / self._ep_flight_steps[f_ids]).item())
+            self._last_flight_z_err = float(torch.mean(self._ep_flight_z_err_sum[f_ids] / self._ep_flight_steps[f_ids]).item())
+        extras["Metrics/flight_pos_err_m"] = torch.tensor(self._last_flight_pos_err, device=self.device)
+        extras["Metrics/flight_z_err_m"] = torch.tensor(self._last_flight_z_err, device=self.device)
+
+        hv_ep = self._ep_hover_steps[env_ids] >= 200.0
+        if bool(hv_ep.any()):
+            h_ids = env_ids[hv_ep]
+            self._last_hover_pos_err = float(torch.mean(self._ep_hover_pos_err_sum[h_ids] / self._ep_hover_steps[h_ids]).item())
+            self._last_hover_z_err = float(torch.mean(self._ep_hover_z_err_sum[h_ids] / self._ep_hover_steps[h_ids]).item())
+        extras["Metrics/hover_pos_err_m"] = torch.tensor(self._last_hover_pos_err, device=self.device)
+        extras["Metrics/hover_z_err_m"] = torch.tensor(self._last_hover_z_err, device=self.device)
+
+        self._ep_steps[env_ids] = 0.0
+        self._ep_rate_err_sum[env_ids] = 0.0
+        self._ep_flight_steps[env_ids] = 0.0
+        self._ep_flight_pos_err_sum[env_ids] = 0.0
+        self._ep_flight_z_err_sum[env_ids] = 0.0
+        self._ep_hover_steps[env_ids] = 0.0
+        self._ep_hover_pos_err_sum[env_ids] = 0.0
+        self._ep_hover_z_err_sum[env_ids] = 0.0
+
+        extras["Metrics/dr_scale"] = torch.tensor(self._current_dr_scale(), device=self.device)
+        self.extras["log"] = extras
+
+        try:
+            self.drone.reset(env_ids)
+        except Exception:
+            pass
+        super()._reset_idx(env_ids)
+
+        n = int(env_ids.numel())
+        tm = self.h_cfg.timing
+        dr = self.h_cfg.dr
+        pt = self.h_cfg.powertrain
+        s = 1.0 if self.cfg.eval_mode else self._current_dr_scale()
+
+        if self.cfg.eval_mode and self._eval_specs is not None:
+            ids_cpu = env_ids.detach().cpu().tolist()
+            local_pos = torch.tensor([self._eval_specs[i].init_pos for i in ids_cpu], dtype=torch.float32, device=self.device)
+            rolls = torch.tensor([self._eval_specs[i].init_rpy_deg[0] * DEG2RAD for i in ids_cpu], device=self.device)
+            pitches = torch.tensor([self._eval_specs[i].init_rpy_deg[1] * DEG2RAD for i in ids_cpu], device=self.device)
+            yaws = torch.tensor([self._eval_specs[i].init_rpy_deg[2] * DEG2RAD for i in ids_cpu], device=self.device)
+
+            self.mass_scale[env_ids] = torch.tensor([self._eval_specs[i].mass_scale for i in ids_cpu], device=self.device)
+            self.inertia_scale[env_ids] = torch.tensor([self._eval_specs[i].inertia_scale for i in ids_cpu], device=self.device)
+            self.thrust_coeff[env_ids] = torch.tensor([self._eval_specs[i].thrust_coeff for i in ids_cpu], device=self.device)
+            self.thrust_exp[env_ids] = torch.tensor([self._eval_specs[i].thrust_exp for i in ids_cpu], device=self.device)
+            self.motor_tau[env_ids] = torch.tensor([self._eval_specs[i].motor_tau for i in ids_cpu], device=self.device)
+            self.com_offset[env_ids] = torch.tensor([self._eval_specs[i].com_offset for i in ids_cpu], device=self.device)
+            self.aero_scale[env_ids] = torch.tensor([self._eval_specs[i].aero_scale for i in ids_cpu], device=self.device)
+            self.delay_steps[env_ids] = torch.tensor([self._eval_specs[i].delay_steps for i in ids_cpu], dtype=torch.long, device=self.device)
+
+            modes = [MODE_BENCH_RATE if self._eval_specs[i].is_bench else MODE_P2P_WAYPOINTS for i in ids_cpu]
+            self.ref_gen.mode[env_ids] = torch.tensor(modes, dtype=torch.long, device=self.device)
+            self.ref_gen.pos_ref[env_ids] = self._eval_pos_ref[env_ids, 0]
+            self.ref_gen.vel_ref[env_ids] = self._eval_vel_ref[env_ids, 0]
+            self.ref_gen.acc_ref[env_ids] = self._eval_acc_ref[env_ids, 0]
+            self.ref_gen.yaw_ref[env_ids] = self._eval_yaw_ref[env_ids, 0]
+            self.ref_gen.bench_omega_ref[env_ids] = self._eval_bench_omega[env_ids, 0]
+            self.ext_force_world[env_ids] = self._eval_ext_force_w[env_ids, 0]
+            self.ext_torque_body[env_ids] = self._eval_ext_torque_b[env_ids, 0]
         else:
-            action_delay = torch.full(
-                (n,), int(self.cfg.baseline_action_delay_steps), dtype=torch.long, device=self.device
-            )
+            def _u(shape, lo, hi):
+                return lo + (hi - lo) * torch.rand(shape, device=self.device, generator=self._dr_gen)
 
-        self.set_domain_params(
-            env_ids=ids,
-            mass_scale=mass_scale,
-            inertia_scale=inertia_scale,
-            thrust_gain=thrust_gain,
-            com_offset=com_offset,
-            motor_tau=motor_tau,
-            rate_gain_scale=rate_gain_scale,
-            drag_scale=drag_scale,
-            wind_sigma=wind_sigma,
-            action_delay_steps=action_delay,
+            def _blend(shape, lo, hi, nom):
+                raw = _u(shape, lo, hi)
+                return nom + (raw - nom) * s
+
+            local_pos = torch.zeros(n, 3, device=self.device)
+            local_pos[:, 0:2] = _u((n, 2), -0.4, 0.4)
+            local_pos[:, 2] = tm.init_z_m + _u((n,), -0.3, 0.3)
+            rolls = _u((n,), -tm.init_rp_deg * DEG2RAD, tm.init_rp_deg * DEG2RAD)
+            pitches = _u((n,), -tm.init_rp_deg * DEG2RAD, tm.init_rp_deg * DEG2RAD)
+            yaws = _u((n,), -tm.init_yaw_deg * DEG2RAD, tm.init_yaw_deg * DEG2RAD)
+
+            if dr.enable_dr and s > 0.0:
+                self.mass_scale[env_ids] = _blend((n,), *dr.mass_scale_range, 1.0)
+                self.inertia_scale[env_ids] = _blend((n, 3), *dr.inertia_scale_range, 1.0)
+                self.thrust_coeff[env_ids] = _blend((n,), *dr.thrust_coeff_range, 1.0)
+                self.thrust_exp[env_ids] = _blend((n,), *dr.thrust_exp_range, pt.thrust_exponent_nom)
+                self.motor_tau[env_ids] = _blend((n,), *dr.motor_tau_range_s, pt.motor_tau_nom)
+                com_xy = _u((n, 2), -dr.com_offset_xy_m * s, dr.com_offset_xy_m * s)
+                com_z = _u((n, 1), -dr.com_offset_z_m * s, dr.com_offset_z_m * s)
+                self.com_offset[env_ids] = torch.cat([com_xy, com_z], dim=-1)
+                self.aero_scale[env_ids] = _blend((n,), *dr.aero_scale_range, 1.0)
+                d_choices = torch.tensor(dr.delay_steps_choices, dtype=torch.long, device=self.device)
+                d_idx = torch.randint(0, len(d_choices), (n,), device=self.device, generator=self._dr_gen)
+                self.delay_steps[env_ids] = d_choices[d_idx]
+            else:
+                self.mass_scale[env_ids] = 1.0
+                self.inertia_scale[env_ids] = 1.0
+                self.thrust_coeff[env_ids] = 1.0
+                self.thrust_exp[env_ids] = pt.thrust_exponent_nom
+                self.motor_tau[env_ids] = pt.motor_tau_nom
+                self.com_offset[env_ids] = 0.0
+                self.aero_scale[env_ids] = 1.0
+                self.delay_steps[env_ids] = 0
+
+            # Sample composite external disturbances
+            self._wind_ou[env_ids] = 0.0
+            if dr.enable_disturbances and s > 0.0:
+                ang = _u((n,), 0.0, 2.0 * math.pi)
+                wmag = _u((n,), 0.0, dr.wind_const_max_n * s)
+                self._wind_const[env_ids] = torch.stack(
+                    [wmag * torch.cos(ang), wmag * torch.sin(ang), _u((n,), -0.4 * s, 0.4 * s)], dim=-1
+                )
+                # Force push pulse
+                f_act = torch.rand((n,), device=self.device, generator=self._dr_gen) < dr.force_push_prob
+                f_t0 = _u((n,), 2.0, tm.episode_length_s - 2.0)
+                f_dur = _u((n,), *dr.force_push_dur_range_s)
+                f_dir = torch.randn((n, 3), device=self.device, generator=self._dr_gen)
+                f_dir[:, 2] *= 0.4
+                f_dir = f_dir / torch.linalg.norm(f_dir, dim=-1, keepdim=True).clamp(min=1e-5)
+                f_mag = _u((n,), *dr.force_push_range_n) * s
+                self._fpush_active[env_ids] = f_act
+                self._fpush_t0[env_ids] = f_t0
+                self._fpush_t1[env_ids] = f_t0 + f_dur
+                self._fpush_vec[env_ids] = f_dir * f_mag.unsqueeze(-1)
+
+                # Torque impulse pulse
+                t_act = torch.rand((n,), device=self.device, generator=self._dr_gen) < dr.torque_pulse_prob
+                t_t0 = _u((n,), 1.5, tm.episode_length_s - 1.5)
+                axes = torch.randint(0, 3, (n,), device=self.device, generator=self._dr_gen)
+                signs = torch.where(
+                    torch.rand((n,), device=self.device, generator=self._dr_gen) < 0.5,
+                    -torch.ones(n, device=self.device),
+                    torch.ones(n, device=self.device),
+                )
+                t_sc = _u((n,), *dr.torque_pulse_scale_range) * s
+                j_nom = torch.tensor(pt.inertia_nom, device=self.device)
+                t_vec = torch.zeros(n, 3, device=self.device)
+                t_vec[torch.arange(n, device=self.device), axes] = (
+                    j_nom[axes] * (dr.torque_pulse_accel_base_deg_s2 * DEG2RAD) * t_sc * signs
+                )
+                self._tpulse_active[env_ids] = t_act
+                self._tpulse_t0[env_ids] = t_t0
+                self._tpulse_t1[env_ids] = t_t0 + dr.torque_pulse_dur_s
+                self._tpulse_vec[env_ids] = t_vec
+            else:
+                self._wind_const[env_ids] = 0.0
+                self._fpush_active[env_ids] = False
+                self._tpulse_active[env_ids] = False
+            self.ext_force_world[env_ids] = 0.0
+            self.ext_torque_body[env_ids] = 0.0
+
+            self.ref_gen.reset_idx(env_ids, init_pos=local_pos, init_yaw=yaws)
+
+        self._apply_mass_inertia(env_ids)
+
+        q_wxyz = quat_from_euler_xyz_wxyz(rolls, pitches, yaws)
+        root_pose = torch.cat([local_pos + self.scene.env_origins[env_ids], wxyz_to_xyzw(q_wxyz)], dim=-1)
+        root_vel = torch.zeros(n, 6, device=self.device)
+        try:
+            self.drone.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
+            self.drone.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
+        except AttributeError:
+            self.drone.write_root_pose_to_sim(root_pose, env_ids)
+            self.drone.write_root_velocity_to_sim(root_vel, env_ids)
+
+        self._reset_q_wxyz[env_ids] = q_wxyz
+        self._reset_pos_local[env_ids] = local_pos
+        self._bench_z_ref[env_ids] = local_pos[:, 2]
+        self._bench_alt_int[env_ids] = 0.0
+        self._just_reset[env_ids] = True
+
+        self.outer_loop.reset_idx(env_ids)
+        self.fc.reset_idx(
+            env_ids,
+            thrust_coeff=self.thrust_coeff[env_ids],
+            thrust_exp=self.thrust_exp[env_ids],
+            motor_tau=self.motor_tau[env_ids],
+            com_offset=self.com_offset[env_ids],
+            aero_scale=self.aero_scale[env_ids],
+            delay_steps=self.delay_steps[env_ids],
         )
+        self.obs_adapter.reset_idx(env_ids, generator=self._noise_gen, dr_scale=s)
+        if self.cfg.eval_mode and self._eval_specs is not None and self.obs_adapter.enable_sensor_noise:
+            sn = self.h_cfg.sensor_noise
+            for env_i in env_ids.detach().cpu().tolist():
+                crng = np.random.default_rng(self._eval_specs[env_i].noise_seed)
+                self.obs_adapter.gyro_bias[env_i] = torch.tensor(
+                    crng.uniform(-sn.gyro_bias_init_deg_s, sn.gyro_bias_init_deg_s, size=3) * DEG2RAD,
+                    dtype=torch.float32, device=self.device,
+                )
+                self.obs_adapter.tilt_bias[env_i] = torch.tensor(
+                    crng.uniform(-sn.tilt_bias_deg, sn.tilt_bias_deg, size=2) * DEG2RAD,
+                    dtype=torch.float32, device=self.device,
+                )
+                self.obs_adapter.yaw_bias[env_i] = float(crng.uniform(-sn.yaw_bias_init_deg, sn.yaw_bias_init_deg) * DEG2RAD)
+                self.obs_adapter.yaw_drift_rate[env_i] = float(
+                    crng.uniform(-sn.yaw_drift_rate_deg_s, sn.yaw_drift_rate_deg_s) * DEG2RAD
+                )
+                self.obs_adapter.pos_bias[env_i] = torch.tensor(
+                    crng.uniform(-sn.pos_bias_m, sn.pos_bias_m, size=3), dtype=torch.float32, device=self.device
+                )
+                self.obs_adapter.vel_bias[env_i] = torch.tensor(
+                    crng.uniform(-sn.vel_bias_m_s, sn.vel_bias_m_s, size=3), dtype=torch.float32, device=self.device
+                )
 
-    def _sample_static_waypoint_local(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
-        r = torch.sqrt(torch.rand(n, device=self.device)) * self.cfg.wp_xy_radius
-        theta = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.pi
-        z = self._uniform(n, *self.cfg.wp_z_range)
-        pos_local = torch.stack([r * torch.cos(theta), r * torch.sin(theta), z], dim=-1)
-        yaw = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.pi
-        return pos_local, yaw
-
-    def _sample_targets(self, ids: torch.Tensor) -> None:
-        n = len(ids)
-        self._manual_target_override[ids] = False
-
-        if self.cfg.task_mode == "static":
-            is_moving = torch.zeros(n, dtype=torch.bool, device=self.device)
-        elif self.cfg.task_mode == "moving":
-            is_moving = torch.ones(n, dtype=torch.bool, device=self.device)
-        else:
-            is_moving = torch.rand(n, device=self.device) < self.cfg.moving_target_prob
-        self._is_moving_target[ids] = is_moving
-
-        # Static waypoint initialization
-        static_mask = ~is_moving
-        if torch.any(static_mask):
-            s_ids = ids[static_mask]
-            m = len(s_ids)
-            pos_local, yaw = self._sample_static_waypoint_local(m)
-            self.target_pos_w[s_ids] = pos_local + self.scene.env_origins[s_ids]
-            self.target_yaw[s_ids] = yaw
-            self.target_vel_w[s_ids] = 0.0
-
-            sw_min = max(1, int(round(self.cfg.switch_interval_s[0] / self.step_dt)))
-            sw_max = max(sw_min + 1, int(round(self.cfg.switch_interval_s[1] / self.step_dt)))
-            self._next_switch_step[s_ids] = torch.randint(sw_min, sw_max + 1, (m,), dtype=torch.long, device=self.device)
-
-        # Moving 3D smooth Lissajous / helical trajectory initialization
-        if torch.any(is_moving):
-            m_ids = ids[is_moving]
-            m = len(m_ids)
-            cx = self._uniform(m, -1.0, 1.0)
-            cy = self._uniform(m, -1.0, 1.0)
-            cz = self._uniform(m, 1.5, 2.5)
-            ax = self._uniform(m, 0.45, 1.25)
-            ay = self._uniform(m, 0.45, 1.25)
-            az = self._uniform(m, 0.15, 0.45)
-            wx = self._uniform(m, 0.35, 0.70)
-            wy_mult = torch.where(torch.rand(m, device=self.device) < 0.5, torch.ones_like(wx), torch.full_like(wx, 1.5))
-            wy = wx * wy_mult
-            wz = self._uniform(m, 0.25, 0.60)
-            px = self._uniform(m, -math.pi, math.pi)
-            py = self._uniform(m, -math.pi, math.pi)
-            pz = self._uniform(m, -math.pi, math.pi)
-
-            self._traj_center[m_ids] = torch.stack([cx, cy, cz], dim=-1)
-            self._traj_amp[m_ids] = torch.stack([ax, ay, az], dim=-1)
-            self._traj_omega[m_ids] = torch.stack([wx, wy, wz], dim=-1)
-            self._traj_phase[m_ids] = torch.stack([px, py, pz], dim=-1)
-            self._traj_yaw_tangent[m_ids] = torch.rand(m, device=self.device) < 0.5
-            self._traj_yaw0[m_ids] = self._uniform(m, -math.pi, math.pi)
-            self._traj_omega_psi[m_ids] = self._uniform(m, -0.6, 0.6)
-
-            self._eval_moving_targets(m_ids, torch.zeros(m, dtype=torch.float32, device=self.device))
-
-    def _eval_moving_targets(self, ids: torch.Tensor, t_sec: torch.Tensor) -> None:
-        t = t_sec.unsqueeze(-1)
-        angle = self._traj_omega[ids] * t + self._traj_phase[ids]
-        pos_local = self._traj_center[ids] + self._traj_amp[ids] * torch.sin(angle)
-        vel_w = self._traj_amp[ids] * self._traj_omega[ids] * torch.cos(angle)
-
-        self.target_pos_w[ids] = pos_local + self.scene.env_origins[ids]
-        self.target_vel_w[ids] = vel_w
-
-        yaw_tan = torch.atan2(vel_w[:, 1], vel_w[:, 0])
-        yaw_sweep = wrap_angle_pi(self._traj_yaw0[ids] + self._traj_omega_psi[ids] * t_sec)
-        self.target_yaw[ids] = torch.where(self._traj_yaw_tangent[ids], yaw_tan, yaw_sweep)
-
-    def _update_targets(self) -> None:
-        active = ~self._manual_target_override
-
-        # 1. Advance smooth moving targets
-        moving_active = active & self._is_moving_target
-        if torch.any(moving_active):
-            m_ids = moving_active.nonzero(as_tuple=False).squeeze(-1)
-            t_sec = self.episode_length_buf[m_ids].float() * float(self.step_dt)
-            self._eval_moving_targets(m_ids, t_sec)
-
-        # 2. Mid-episode static waypoint switches
-        static_due = active & (~self._is_moving_target) & (self.episode_length_buf >= self._next_switch_step)
-        if torch.any(static_due):
-            s_ids = static_due.nonzero(as_tuple=False).squeeze(-1)
-            m = len(s_ids)
-            cur_local = self.target_pos_w[s_ids] - self.scene.env_origins[s_ids]
-            # Sample new waypoint with jump distance in [0.8, 2.0] m inside wp_xy_radius
-            jump_r = self._uniform(m, 0.8, 2.0)
-            jump_ang = self._uniform(m, -math.pi, math.pi)
-            new_x = cur_local[:, 0] + jump_r * torch.cos(jump_ang)
-            new_y = cur_local[:, 1] + jump_r * torch.sin(jump_ang)
-            xy_norm = torch.hypot(new_x, new_y)
-            max_r = self.cfg.wp_xy_radius
-            # If stepping outside radius, reflect direction back toward origin
-            outside = xy_norm > max_r
-            new_x = torch.where(outside, cur_local[:, 0] - jump_r * torch.cos(jump_ang), new_x)
-            new_y = torch.where(outside, cur_local[:, 1] - jump_r * torch.sin(jump_ang), new_y)
-            xy_norm2 = torch.hypot(new_x, new_y).clamp(min=1e-6)
-            clamp_scale = torch.clamp(max_r / xy_norm2, max=1.0)
-            new_x = new_x * clamp_scale
-            new_y = new_y * clamp_scale
-            new_z = self._uniform(m, *self.cfg.wp_z_range)
-
-            self.target_pos_w[s_ids] = (
-                torch.stack([new_x, new_y, new_z], dim=-1) + self.scene.env_origins[s_ids]
-            )
-            self.target_yaw[s_ids] = self._uniform(m, -math.pi, math.pi)
-            self.target_vel_w[s_ids] = 0.0
-
-            sw_min = max(1, int(round(self.cfg.switch_interval_s[0] / self.step_dt)))
-            sw_max = max(sw_min + 1, int(round(self.cfg.switch_interval_s[1] / self.step_dt)))
-            self._next_switch_step[s_ids] = self.episode_length_buf[s_ids] + torch.randint(
-                sw_min, sw_max + 1, (m,), dtype=torch.long, device=self.device
-            )
+        self._prev_action[env_ids] = 0.0
+        self._curr_action[env_ids] = 0.0
+        self._has_prev_step[env_ids] = False
+        self._prev_omega_true[env_ids] = 0.0
+        self._diverge_steps[env_ids] = 0
+        self.last_failure_code[env_ids] = 0

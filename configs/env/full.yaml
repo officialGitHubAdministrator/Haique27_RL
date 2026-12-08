@@ -1,62 +1,26 @@
-mode: full
-task_mode: hybrid
-urdf_path: assets/urdf/haique27.urdf
-
-num_envs: 4096
-scene:
-  num_envs: 4096
-  env_spacing: 4.0
-
-sim_dt: 0.005
-decimation: 4
-episode_length_s: 12.0
-
-# Action & flight envelope contract
-max_rate: 3.0
-thrust_mapping: cubic
-carrot_radius_m: 5.0
-arena_radius: 12.0
-arena_z_max: 8.0
-min_height: 0.15
-max_tilt_deg: 85.0
-soft_tilt_deg: 45.0
-
-# Full Sim2Real DR + OU wind + sensor observation noise
-enable_domain_randomization: true
-dr_ramp_steps: 12000
-dr_scale_min: 0.25
-enable_action_delay: true
-baseline_action_delay_steps: 0
-enable_obs_noise: true
-enable_wind: true
-
-mass_range: [1.05, 1.40]
-inertia_scale_range: [0.80, 1.25]
-thrust_gain_range: [0.82, 1.15]
-com_offset_xy_range: [-0.015, 0.015]
-rate_gain_scale_range: [0.75, 1.25]
-motor_tau_range: [0.020, 0.045]
-action_delay_steps_range: [4, 9]
-drag_scale_range: [0.70, 1.30]
-wind_sigma_range: [0.3, 1.5]
-
-obs_noise_std:
-  projected_gravity: 0.015
-  lin_vel: 0.04
-  ang_vel: 0.02
-  rel_pos_err: 0.025
-  yaw_rad: 0.02
-
-# Task reset conditions
-moving_target_prob: 0.5
-init_tilt_deg: 30.0
-init_lin_vel_max: 0.6
-init_ang_vel_max: 0.4
-
-runner:
-  seed: 42
+# Stage 3: Full Agile Hierarchical Control (Sqrt-P Cascade + Velocity DOB + Full DR & Wind)
+stage: 3
+action_history: 2
+outer_loop:
+  kp_pos_xy: 2.7
+  kv_xy: 7.2
+  v_max_xy: 6.0
+  a_brake_xy: 4.5
+  dob_gain_xy: 2.4
+  dob_limit_m_s2: 5.0
+  max_tilt_deg: 45.0
+fc:
+  residual_rate_deg_s: [45.0, 45.0, 30.0]
+  residual_thrust_frac: 0.35
+  rate_cmd_clip_deg_s: 240.0
+dr:
+  enable_dr: true
+  enable_disturbances: true
+  dr_scale_start: 1.0
+  dr_ramp_steps: 0
+sensor_noise:
+  enable: true
+ppo:
+  num_envs: 512
   num_steps_per_env: 32
-  max_iterations: 2000
-  save_interval: 100
-  learning_rate: 5.0e-4
-  init_std: 0.5
+  stage3_iters: 400

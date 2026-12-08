@@ -1,94 +1,112 @@
-# Haique27_RL
+# Haique27_RL（三层分层解耦强化学习抗扰飞控分支）
 
-7 寸四旋翼强化学习训练与模型导出仓库，基于 Isaac Lab 和 RSL-RL（PPO）。
-策略按 50 Hz 输出三轴期望角速度与归一化总推力，训练完成后导出 `.onnx` 模型。
+基于 **Isaac Lab 3.0 + RSL-RL 5.5.1（PPO）** 的海雀27（Haique27）非端到端**三层分层解耦**强化学习飞行控制系统，目录结构与主仓库 `Haique27_RL` 完全对齐：
 
-本仓库只包含仿真训练、评估和导出脚本；ROS2接口见 [docs/INTERFACE_CONTRACT.md](docs/INTERFACE_CONTRACT.md)。目前仅在仿真中训练和评估，尚未在实机上验证。
+1. **外环（100 Hz）**：PX4 风格 $C^1$ 平方根制动位置→速度串级律（Sqrt-P Cascade）+ 无特权一阶动量速度扰动观测器（Velocity DOB）+ Lee SE(3) 几何姿态环。
+2. **中层 RL 抗扰层（100 Hz）**：56 维观测（4 帧 × 12 维 FLU/偏航不变特征 + `K=2` 动作历史）→ 4 维有界 CTBR 残差 `[Δp, Δq, Δr, ΔT]`，导出单文件 `policy.onnx`（`188.89 KB`，单线程 CPU 延迟 `0.0114 ms/步`）。
+3. **底层安全兜底内环（500 Hz）**：三轴角速度 PID + 硬安全限幅（`±240°/s`、`20%–85%` 推力包线）+ FLU 四电机 X 混控 + 非线性油门-推力与 25 ms 一阶滞后模型。
 
-## 环境
+---
 
-Python `3.12`。依赖由本地已配置好的 `IsaacLab` 虚拟环境提供，不要在本仓库直接运行 `uv sync`。将本仓库以无依赖方式挂载进 `IsaacLab/.venv`：
+## 环境安装
+
+Python `3.12`。复用已配置好的 `IsaacLab/.venv`，以无依赖方式挂载本仓库：
 
 ```bash
-export ISAACLAB_DIR=/path/to/IsaacLab
+export ISAACLAB_DIR=/home/fuker/drone_ws/IsaacLab
 "${ISAACLAB_DIR}/.venv/bin/python" -m pip install --no-deps -e .
 ```
 
-## 运行
+---
 
-### 训练
+## 常用运行命令
 
-`configs/env/` 下提供了常用预设配置（`baseline.yaml`、`dr.yaml`、`full.yaml`、`rtx5060_smoke.yaml`、`rtx5060_full.yaml`、`rtx4090_full.yaml`）：
+### 1. Isaac Sim 6.2 3D 交互点到点飞行控制（推荐优先体验）
 
-```bash
-# 使用指定配置无头训练
-"${ISAACLAB_DIR}/.venv/bin/python" scripts/train.py \
-  --config configs/env/rtx5060_full.yaml \
-  --headless \
-  --log_dir logs/train_5060_full
-
-# 冒烟脚本（训练 + 评估 + 导出）
-ISAACLAB_DIR=/path/to/IsaacLab ./scripts/run_5060_smoke.sh
-
-# 4090 服务器训练脚本（4096 并发 + 评估 + 导出）
-ISAACLAB_DIR=/path/to/IsaacLab ./scripts/run_4090_train.sh
-```
-
-### 评估与导出
+支持 **3D 绿球鼠标拖动**、**滑块 / 预设点**、**方向键 / IJKL / UO 键盘操控**、**`Smooth / Normal / Sport` 三挡敏捷度切换**、**实时风力 / 4.5 N 推力 / 800°/s² 力矩 / 质量 ±15% 扰动注入** 以及 **实时 `v_peak` & `Settling Time` 计时**：
 
 ```bash
-# 评估 .pt 模型（加 --onnx path/to/policy.onnx 可评估导出模型）
-"${ISAACLAB_DIR}/.venv/bin/python" scripts/eval.py \
-  --checkpoint logs/train_5060_full/model_2499.pt \
-  --mode full --num_envs 64 --headless \
-  --output_dir logs/train_5060_full/eval
-
-# 导出单文件 ONNX 并做 PyTorch/ONNXRuntime 输出对比
-"${ISAACLAB_DIR}/.venv/bin/python" scripts/export_onnx.py \
-  --checkpoint logs/train_5060_full/model_2499.pt \
-  --output logs/train_5060_full/policy.onnx \
-  --verify
+OMNI_KIT_ACCEPT_EULA=yes PYTHONPATH=src \
+  "${ISAACLAB_DIR}/.venv/bin/python" scripts/play.py \
+  --checkpoint logs/train_hierarchical_agile/model_final.pt
 ```
 
-### 可视化与测试
+### 2. 训练（支持 YAML 预设与三阶段课程热启动）
 
 ```bash
-# 3D 交互演示（可换 --onnx path/to/policy.onnx，或加 --target 0 0 1.5 0 启动即锁定手动目标）
-"${ISAACLAB_DIR}/.venv/bin/python" scripts/play.py \
-  --checkpoint logs/train_5060_full/model_2499.pt --mode full --task_mode moving
+# 快速冒烟检查（环境 + PPO + ONNX 一致性 + 外环点到点稳停）
+OMNI_KIT_ACCEPT_EULA=yes PYTHONPATH=src \
+  "${ISAACLAB_DIR}/.venv/bin/python" scripts/train.py --smoke --headless
 
-# 无头渲染 3D 轨迹视频
-"${ISAACLAB_DIR}/.venv/bin/python" scripts/render_video.py \
-  --checkpoint logs/train_5060_full/model_2499.pt --mode full --task_mode moving \
-  --output logs/train_5060_full/sim_3d.mp4
+# 完整三阶段课程训练（Stage 1 基线 -> Stage 2 域随机化抗扰 -> Stage 3 敏捷航点轨迹）
+./scripts/run_agile_pipeline.sh logs/my_run
 
-# 单元测试
-OMNI_KIT_ACCEPT_EULA=YES "${ISAACLAB_DIR}/.venv/bin/python" -m pytest tests/ -v
+# 或单阶段指定 YAML 预设训练
+OMNI_KIT_ACCEPT_EULA=yes PYTHONPATH=src \
+  "${ISAACLAB_DIR}/.venv/bin/python" scripts/train.py \
+  --config configs/env/full.yaml \
+  --init_checkpoint logs/train_hierarchical_agile/model_final.pt \
+  --headless --log_dir logs/my_agile_ft
 ```
 
-`play.py` 参数与交互模式说明：
-- `--mode {baseline,dr,full}`（默认 `full`）：环境物理与域随机化模式（`baseline` 标称无随机化、`dr` 物理随机化+延迟、`full` 含观测噪声与风扰）。
-- `--task_mode {static,moving,hybrid}`（默认 `moving`）：自动目标生成模式（定点、平滑移动、混合）。
-- 运行时可在 **AUTO**（按 `--task_mode` 自动生成目标）与 **MANUAL**（手动固定目标）间随时切换：
-  - 窗口内 `Target Control` 面板：拖动 `X / Y / Z / Yaw` 滑块或点击 `Home (0, 0, 1.5)` 自动进入 `MANUAL`，取消 `Manual Override` 或点 `Auto Mode` 切回 `AUTO`。
-  - 终端直接输入：`x y z [yaw_deg]`（如 `1.5 -1.0 2.5 90`）、`home` 或 `auto`。
+### 3. 全量 78 场景评估、ONNX 导出与视频渲染
 
-## 目录与文档
+```bash
+# 78 场景全量评估（B1-B4 台架四指标 + F1-F5 自主飞行/OOD）并生成报告
+OMNI_KIT_ACCEPT_EULA=yes PYTHONPATH=src \
+  "${ISAACLAB_DIR}/.venv/bin/python" scripts/eval.py \
+  --checkpoint logs/train_hierarchical_agile/model_final.pt \
+  --headless --output_dir logs/eval_run --report
+
+# 导出单文件 ONNX 并验证 PyTorch vs ONNX Runtime 数值一致性 (<1e-5)
+PYTHONPATH=src "${ISAACLAB_DIR}/.venv/bin/python" scripts/export_onnx.py \
+  --checkpoint logs/train_hierarchical_agile/model_final.pt \
+  --output logs/train_hierarchical_agile/policy.onnx --verify
+
+# 无头渲染双机对比 3D 评估视频（MP4）
+OMNI_KIT_ACCEPT_EULA=yes PYTHONPATH=src \
+  "${ISAACLAB_DIR}/.venv/bin/python" scripts/render_video.py \
+  --checkpoint logs/train_hierarchical_agile/model_final.pt
+
+# 运行单元测试
+PYTHONPATH=src "${ISAACLAB_DIR}/.venv/bin/python" -m pytest tests/ -v
+```
+
+---
+
+## 核心实测结果（`logs/train_hierarchical_agile/`）
+
+- **申报书第 9 页 4 项硬指标全部 PASS**：
+  - `B1` 悬停角速率三轴最大 RMSE：**`1.54 °/s`**（目标 `≤ 5°/s`）
+  - `B2` ±20°/s 阶跃稳定时间 / 超调：**`0.110 s / 5.7%`**（目标 `≤ 0.5 s / ≤ 25%`）
+  - `B3` 800°/s² 脉冲扰动恢复：**`0.116 s`**（目标 `≤ 1.0 s`，较基线快 `3.7×`）
+  - `B4` 质量 ±15% / 惯量 ±20%：**`0.0%` 失控 / `7.68 °/s`**（较基线降 `27.8%`）
+- **自主飞行 F1–F5**：
+  - `F1` 扰动悬停：`0.078 m`（Z 误差 `0.073 m`）
+  - `F2` 点到点到达率 / 稳态误差：**`100.0% (8/8)` / `0.046 m`**
+  - `F3` 随机三维航点到达率 / 驻留误差：**`100.0%` / `0.047 m`**
+  - `F4` 平滑轨迹 RMSE / 停驻误差：**`0.117 m / 0.057 m`**
+  - `F5` OOD 极限边界（质量 ±20%、惯量 ±25%、30 ms 延迟）：**`0.0%` 失控 / `0.179 m`**（基线 `25%` 失控）
+- **高速点到点稳停**：3 m 无风冲刺峰值 `4.40 m/s`、`1.66 s` 稳停（超调 `2 cm`）；3 N 顶风 3 m 逆风冲刺峰值 `4.03 m/s`、`2.01 s` 稳停（超调 `2 cm`）。
+
+---
+
+## 目录结构
 
 ```text
 Haique27_RL/
 ├── assets/
-│   ├── thrust_bench/            # 动力台架标定数据
-│   └── urdf/haique27.urdf       # 7 寸四旋翼简化 URDF
+│   ├── thrust_bench/            # 动力台架标定数据说明与 JSON 接入钩子
+│   └── urdf/haique27.urdf       # 海雀27 四旋翼 URDF 模型
 ├── configs/
-│   ├── env/                     # 环境与训练预设 YAML
-│   └── px4/                     # 飞控与机载对齐参数
+│   ├── env/                     # baseline / dr / full / rtx5070_agile YAML 预设
+│   └── px4/                     # PX4 500 Hz PID 与安全限幅对齐参数
 ├── docs/
-│   ├── SPEC.md                  # 项目范围、路线与分层控制说明
-│   ├── HARDWARE.md              # 硬件选型与接线记录
-│   └── INTERFACE_CONTRACT.md    # 观测、动作、坐标系与 ONNX 接口契约
+│   ├── SPEC.md                  # 三层分层解耦架构与验收规范
+│   ├── HARDWARE.md              # 机架惯量与非线性动力模型参数
+│   └── INTERFACE_CONTRACT.md    # 56D 观测 / 4D CTBR 残差 / 坐标系 / ONNX 接口契约
+├── logs/train_hierarchical_agile/ # 已验证 Agile V2 权重、ONNX、78 场景报告与图表
 ├── scripts/                     # train / eval / export_onnx / play / render_video
-├── src/haique27_rl/             # 动力学、Isaac Lab 环境、PPO 配置与数学工具
-├── tests/                       # 单元测试
-└── tests_e2e/                   # 端到端验收测试
+├── src/haique27_rl/             # dynamics / envs / models / utils 核心源码包
+└── tests/                       # 单元测试（dynamics / env invariants / pipeline & ONNX）
 ```

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "haique27-rl"
-version = "0.1.0"
-description = "Sim2Real RL training, evaluation, and ONNX export for the Haique27 7-inch quadrotor in Isaac Lab 3.0."
+version = "0.2.0"
+description = "Three-layer hierarchical decoupled Sim2Real RL flight control, evaluation, and ONNX export for Haique27 in Isaac Lab 3.0."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -21,7 +21,6 @@ dev = [
     "ruff>=0.11",
 ]
 
-# Allows Isaac Lab 3.0 CLI (isaaclab.cli.load_external_tasks) to auto-discover registered Gym tasks.
 [project.entry-points."isaaclab.tasks"]
 haique27 = "haique27_rl.envs"
 
@@ -34,58 +33,13 @@ package = true
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-extend-exclude = [
-    "logs",
-    ".vscode",
-    ".agents",
-    ".git",
-]
+extend-exclude = ["logs", ".vscode", ".git"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E402"]
 
-[tool.ruff.lint.isort]
-known-first-party = ["haique27_rl"]
-section-order = [
-    "future",
-    "standard-library",
-    "third-party",
-    "isaaclab",
-    "isaaclab-rl",
-    "isaaclab-tasks",
-    "isaaclab-assets",
-    "first-party",
-    "local-folder",
-]
-
-[tool.ruff.lint.isort.sections]
-isaaclab = ["isaaclab", "isaaclab_newton", "isaaclab_ov", "isaaclab_physx"]
-"isaaclab-rl" = ["isaaclab_rl"]
-"isaaclab-tasks" = ["isaaclab_tasks"]
-"isaaclab-assets" = ["isaaclab_assets"]
-
-[tool.ruff.lint.per-file-ignores]
-"**/__init__.py" = ["F401", "F403"]
-
-[tool.ruff.format]
-docstring-code-format = true
-
-[tool.pyright]
-include = ["src", "scripts", "tests"]
-exclude = ["**/__pycache__", "**/logs", ".git", ".venv", ".vscode", ".agents"]
-extraPaths = ["src"]
-typeCheckingMode = "basic"
-pythonVersion = "3.12"
-pythonPlatform = "Linux"
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra"
-markers = [
-    "unit: test exercises isolated logic and does not launch the simulator",
-    "integration: test drives the simulator/scene/environment end-to-end",
-    "smoke: tests for core installation, task, and RL functionality",
-    "kitless: test must pass inside the Kit-less container, which has no Isaac Sim runtime",
-]

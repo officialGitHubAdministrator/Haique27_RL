@@ -1,3 +1,1 @@
-"""Haique27_RL: Autonomous Multi-Rotor RL Control Framework."""
-
-__version__ = "0.1.0"
+"""Haique27 three-layer hierarchical decoupled RL flight control package."""

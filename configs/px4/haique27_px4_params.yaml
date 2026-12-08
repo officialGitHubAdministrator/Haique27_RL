@@ -1,49 +1,27 @@
-# PX4 v1.14.3 (MicoAir743) & Onboard Policy Runner Alignment Parameters for Haique27 (Interface Contract v5)
-airframe:
-  name: haique27
-  frame_type: quad_x
-  wheelbase_diag_m: 0.295
-  arm_length_m: 0.1475
-  arm_xy_m: 0.1043
-  rotor_radius_m: 0.0889
-  nominal_mass_kg: 1.20
-  f_motor_max_n: 23.16
-  f_quad_max_n: 92.63
-  twr_nominal: 7.871
-
-px4:
-  firmware: v1.14.3
-  flight_controller: MicoAir743
-  COM_OF_LOSS_T: 0.5
-  COM_OBL_RC_ACT: 0
-  DSHOT_CONFIG: 600
-  IMU_GYRO_CUTOFF: 31.8
-  MC_ROLLRATE_MAX: 171.89
-  MC_PITCHRATE_MAX: 171.89
-  MC_YAWRATE_MAX: 171.89
-  MPC_THR_HOVER: 0.127
-  MPC_THR_MIN: 0.05
-  MPC_THR_MAX: 1.0
-
-policy_runner:
-  interface_contract_version: v5
-  obs_dim: 72
-  obs_frame_dim: 18
-  history_len: 4
-  history_order: oldest_to_newest
-  action_dim: 4
-  action_order: [wx_cmd, wy_cmd, wz_cmd, thrust_cmd]
-  control_hz: 50.0
-  inner_loop_hz: 200.0
-  max_rate: 3.0
-  thrust_mapping: cubic
-  carrot_radius_m: 5.0
-  hover_thrust: 0.127
-  min_thrust: 0.05
-  max_thrust: 1.0
-  watchdog_timeout_s: 0.2
-  quat_order_px4: wxyz
-  quat_order_ros_and_sim: xyzw
-  body_frame: FLU
+# Haique27 PX4 / Flight-Controller Alignment Parameters (500 Hz Inner Rate Loop + 100 Hz RL CTBR Residual)
+frame_conventions:
   world_frame: ENU
-  px4_frame: FRD
+  body_frame: FLU
+  px4_fmu_frame: FRD
+  flu_to_frd_diag: [1.0, -1.0, -1.0]
+
+inner_rate_pid_500hz:
+  kp: [0.082, 0.107, 0.104]
+  ki: [0.200, 0.260, 0.200]
+  kd: [0.0010, 0.0013, 0.0005]
+  i_limit: [0.25, 0.25, 0.20]
+  d_lpf_tau_s: 0.008
+
+ctbr_residual_safety_gates_100hz:
+  residual_rate_limit_deg_s: [45.0, 45.0, 30.0]
+  residual_thrust_frac_limit: 0.35
+  rate_cmd_hard_clip_deg_s: 240.0
+  thrust_min_frac_of_hover: 0.20
+  thrust_max_frac_of_tmax: 0.85
+
+outer_loop_agile_defaults:
+  max_tilt_deg: 45.0
+  v_max_xy_m_s: 6.0
+  a_brake_xy_m_s2: 4.5
+  dob_gain_xy_hz: 2.4
+  dob_limit_m_s2: 5.0
