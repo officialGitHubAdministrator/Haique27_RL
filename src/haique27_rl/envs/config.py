@@ -44,14 +44,14 @@ def urdf_path() -> Path:
 class PowertrainConfig:
     """Haique27 URDF rigid-body & nonlinear throttle-to-thrust powertrain parameters."""
 
-    mass_nom: float = 1.200  # kg (haique27.urdf)
-    inertia_nom: tuple[float, float, float] = (0.004102, 0.005349, 0.007406)  # kg*m^2
+    mass_nom: float = 0.974  # kg (haique27.urdf: 450g airframe + 278g bottom Jetson + 246g top battery)
+    inertia_nom: tuple[float, float, float] = (0.003889, 0.004482, 0.006726)  # kg*m^2 (Steiner composite at CoM)
     gravity: float = 9.81
     motor_lx: float = 0.104298  # m
     motor_ly: float = 0.104298  # m
     yaw_torque_coeff: float = 0.022  # m
     motor_f_min: float = 0.05  # N
-    motor_f_max: float = 7.50  # N -> T_max_nom = 30.0 N (T/W = 2.55)
+    motor_f_max: float = 7.50  # N -> T_max_nom = 30.0 N (T/W = 3.14 on 0.974 kg)
     # Nonlinear throttle-thrust mapping f = f_min + (f_max - f_min) * u^gamma (Proposal 2.1a)
     thrust_exponent_nom: float = 1.90
     motor_tau_nom: float = 0.025  # s (25 ms ESC/motor first-order lag)
@@ -286,7 +286,7 @@ class PPOConfig:
 class HierarchicalConfig:
     """Complete frozen configuration for Haique27 three-layer hierarchical RL system."""
 
-    spec_version: str = "hierarchical_v2.0_agile"
+    spec_version: str = "hierarchical_v2.1_real974g"
     action_history: int = 2  # inherited from report.md A4_B2 (lowest RMSE & variance, OOD delay robust)
     powertrain: PowertrainConfig = field(default_factory=PowertrainConfig)
     outer_loop: OuterLoopConfig = field(default_factory=OuterLoopConfig)

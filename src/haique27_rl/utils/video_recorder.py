@@ -138,11 +138,11 @@ def _build_haique27_visual(stage, root_path: str, mats: dict[str, Any], ghost: b
         UsdShade.MaterialBindingAPI(b).Bind(_m("carbon" if not ghost else "ghost_body"))
         prop_rot_ops.append(rop)
 
-    add_box("stack", (0.0, 0.0, 0.006), (0.048, 0.048, 0.022), 0.0, "gold")
-    add_box("jetson", (0.016016, 0.0, 0.038), (0.105, 0.082, 0.034), 0.0, "jetson")
-    add_cyl("gps_mast", (-0.055, 0.0, 0.055), 0.006, 0.045, "gps")
-    add_cyl("gps_puck", (-0.055, 0.0, 0.082), 0.022, 0.014, "gps")
-    add_box("battery", (-0.002264, 0.0, -0.026140), (0.138, 0.046, 0.044), 0.0, "battery")
+    add_box("stack", (0.0, 0.0, 0.004), (0.048, 0.048, 0.022), 0.0, "gold")
+    add_box("jetson", (0.0, 0.0, -0.038), (0.105, 0.082, 0.038), 0.0, "jetson")
+    add_box("battery", (0.0, 0.0, 0.029), (0.105, 0.038, 0.036), 0.0, "battery")
+    add_cyl("gps_mast", (-0.075, 0.0, 0.045), 0.006, 0.045, "gps")
+    add_cyl("gps_puck", (-0.075, 0.0, 0.072), 0.022, 0.014, "gps")
     return t_op, o_op, prop_rot_ops
 
 

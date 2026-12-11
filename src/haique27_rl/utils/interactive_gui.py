@@ -363,7 +363,7 @@ def run_interactive_gui(
 
                     ui.Spacer(height=6)
                     ui.Label("Live Disturbance & Mass DR Test", style={"font_size": 14, "color": 0xFF66BBFF})
-                    lbl_mass = ui.Label("Current Mass Scale: 1.00x (1.20 kg)")
+                    lbl_mass = ui.Label(f"Current Mass Scale: 1.00x ({h_gui.powertrain.mass_nom:.3f} kg)")
                     with ui.HStack(height=26, spacing=4):
                         ui.Button("0.85x (-15%)", clicked_fn=lambda: _set_mass(0.85))
                         ui.Button("1.00x (Nom)", clicked_fn=lambda: _set_mass(1.00))
@@ -524,7 +524,7 @@ def run_interactive_gui(
                         env.mass_scale.fill_(state["mass_scale"])
                         env._apply_mass_inertia(torch.tensor([0, 1], dtype=torch.long, device=env.device))
                         if lbl_mass is not None:
-                            lbl_mass.text = f"Current Mass Scale: {state['mass_scale']:.2f}x ({1.20 * state['mass_scale']:.2f} kg)"
+                            lbl_mass.text = f"Current Mass Scale: {state['mass_scale']:.2f}x ({h_gui.powertrain.mass_nom * state['mass_scale']:.3f} kg)"
 
                     # 3. Check if user dragged the green target sphere in the 3D viewport!
                     if not state["usd_dirty"]:

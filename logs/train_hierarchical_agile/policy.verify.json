@@ -7,8 +7,8 @@
   "opset": 17,
   "verify_samples": 256,
   "max_abs_diff": 4.76837158203125e-07,
-  "mean_abs_diff": 4.29654392064549e-08,
+  "mean_abs_diff": 4.63687683804892e-08,
   "parity_passed": true,
-  "cpu_1thread_latency_ms": 0.0103,
-  "realtime_100hz_budget_pct": 0.103
+  "cpu_1thread_latency_ms": 0.0105,
+  "realtime_100hz_budget_pct": 0.105
 }
