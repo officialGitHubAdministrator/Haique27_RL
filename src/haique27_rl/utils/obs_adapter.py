@@ -181,6 +181,7 @@ class HierarchicalObsAdapter:
         return self.last_q_meas, self.last_pos_meas, self.last_vel_w_meas
 
     def record_issued_action(self, action_clipped: torch.Tensor) -> None:
+        # Append after inference. The next observation reads issued actions oldest first.
         a = torch.clamp(action_clipped, -1.0, 1.0)
         self.action_hist.copy_(torch.roll(self.action_hist, shifts=-1, dims=1))
         self.action_hist[:, -1, :].copy_(a)
@@ -250,6 +251,7 @@ class HierarchicalObsAdapter:
             dim=-1,
         )
 
+        # State frames are newest first. On reset, fill every slot with the first measurement.
         if bool(first.any()):
             self.actor_state_hist[first] = actor_frame[first].unsqueeze(1).expand(-1, STATE_HISTORY_FRAMES, -1)
             self.critic_state_hist[first] = critic_frame[first].unsqueeze(1).expand(-1, STATE_HISTORY_FRAMES, -1)
@@ -265,6 +267,7 @@ class HierarchicalObsAdapter:
 
         self.has_prev_frame.fill_(True)
 
+        # V3.3 (K=2): [F(t), F(t-1), F(t-2), F(t-3), a(t-2), a(t-1)].
         actor_flat = self.actor_state_hist.reshape(self.num_envs, -1)
         if self.action_history > 0:
             act_tail = self.action_hist[:, -self.action_history :, :].reshape(self.num_envs, -1)

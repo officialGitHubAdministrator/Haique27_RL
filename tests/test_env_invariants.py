@@ -70,6 +70,60 @@ class TestEnvInvariants(unittest.TestCase):
         )
         self.assertTrue(torch.equal(out0["policy"], snap_p))
 
+    def test_actor_history_order_and_reset(self):
+        """V3.3 packs newest-first states, then oldest-first issued actions."""
+        cfg = HierarchicalConfig.for_stage(3, action_history=2)
+        ad = HierarchicalObsAdapter(cfg, num_envs=1, device="cpu", enable_sensor_noise=False)
+        env_ids = torch.tensor([0])
+        zero = torch.zeros(1, 3)
+
+        def observe(height_error):
+            ad.sample_pose_and_vel_measurements(
+                q_true_wxyz=torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+                pos_local_true=zero,
+                vel_world_true=zero,
+            )
+            return ad.build_observations(
+                omega_true=zero,
+                v_body_true=zero,
+                pos_local_true=zero,
+                pos_ref=torch.tensor([[0.0, 0.0, height_error]]),
+                omega_ref=zero,
+                thrust_ref=torch.tensor([ad.t_nom]),
+                is_bench=torch.tensor([False]),
+                action_exec=torch.zeros(1, ACTION_DIM),
+                ext_force_world=zero,
+                ext_torque_body=zero,
+                mass_scale=torch.ones(1),
+                inertia_scale=torch.ones(1, 3),
+                thrust_coeff=torch.ones(1),
+                com_offset=zero,
+                motor_tau=torch.tensor([cfg.powertrain.motor_tau_nom]),
+                delay_steps=torch.zeros(1, dtype=torch.long),
+            )["policy"][0]
+
+        ad.reset_idx(env_ids)
+        actions = torch.tensor([[0.1, 0.2, 0.3, 0.4], [0.5, -0.6, 0.7, -0.8], [-1.2, 0.9, 0.0, 1.2]])
+        first = observe(0.25)
+        torch.testing.assert_close(first[:48].view(4, 12), first[:12].expand(4, -1))
+        torch.testing.assert_close(first[48:], torch.zeros(8))
+
+        ad.record_issued_action(actions[0:1])
+        second = observe(0.50)
+        torch.testing.assert_close(second[10:48:12], torch.tensor([0.50, 0.25, 0.25, 0.25]))
+        torch.testing.assert_close(second[48:], torch.cat([torch.zeros(4), actions[0]]))
+        ad.record_issued_action(actions[1:2])
+        observe(0.75)
+        ad.record_issued_action(actions[2:3])
+        fourth = observe(1.00)
+        torch.testing.assert_close(fourth[10:48:12], torch.tensor([1.00, 0.75, 0.50, 0.25]))
+        torch.testing.assert_close(fourth[48:].view(2, 4), actions[1:].clamp(-1.0, 1.0))
+
+        ad.reset_idx(env_ids)
+        reset = observe(-0.50)
+        torch.testing.assert_close(reset[10:48:12], torch.full((4,), -0.50))
+        torch.testing.assert_close(reset[48:], torch.zeros(8))
+
     def test_gravity_body_yaw_invariance(self):
         r = torch.tensor([0.2, 0.2])
         p = torch.tensor([-0.15, -0.15])
