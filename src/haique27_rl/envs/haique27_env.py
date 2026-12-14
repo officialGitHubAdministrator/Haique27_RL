@@ -113,6 +113,8 @@ class HierarchicalFlightEnv(DirectRLEnv):
         self.mass_scale = torch.ones(self.num_envs, device=self.device)
         self.inertia_scale = torch.ones(self.num_envs, 3, device=self.device)
         self.thrust_coeff = torch.ones(self.num_envs, device=self.device)
+        self.motor_asym = torch.ones(self.num_envs, 4, device=self.device)
+        self.battery_sag_rate = torch.zeros(self.num_envs, device=self.device)
         self.thrust_exp = torch.full((self.num_envs,), self.h_cfg.powertrain.thrust_exponent_nom, device=self.device)
         self.motor_tau = torch.full((self.num_envs,), self.h_cfg.powertrain.motor_tau_nom, device=self.device)
         self.com_offset = torch.zeros(self.num_envs, 3, device=self.device)
@@ -140,9 +142,11 @@ class HierarchicalFlightEnv(DirectRLEnv):
         self.ext_torque_body = torch.zeros(self.num_envs, 3, device=self.device)
 
         # Reward / termination trackers
+        self._prev2_action = torch.zeros(self.num_envs, ACTION_DIM, device=self.device)
         self._prev_action = torch.zeros(self.num_envs, ACTION_DIM, device=self.device)
         self._curr_action = torch.zeros(self.num_envs, ACTION_DIM, device=self.device)
         self._has_prev_step = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._has_prev2_step = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._prev_omega_true = torch.zeros(self.num_envs, 3, device=self.device)
         self._diverge_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self._diverge_limit = max(1, int(round(self.h_cfg.timing.diverge_hold_s / self.policy_dt)))
@@ -333,6 +337,7 @@ class HierarchicalFlightEnv(DirectRLEnv):
         self._prev_omega_true.copy_(omega_true)
         self._omega_ref_active.copy_(self.omega_ref)
 
+        self._prev2_action.copy_(self._prev_action)
         self._prev_action.copy_(self._curr_action)
         self._curr_action.copy_(a_clip)
 
@@ -488,11 +493,15 @@ class HierarchicalFlightEnv(DirectRLEnv):
         r_bench_equiv = 1.50 * r_rate
         r_pos_settle = flight_f * r_flight_pos + (1.0 - flight_f) * r_bench_equiv
 
-        # 3. Smoothness, angular acceleration, motor saturation, safety
+        # 3. Smoothness (1st-order delta + 2nd-order jerk), angular acc, motor sat, safety (a_3 exempt from mag penalty!)
         valid_diff = self._has_prev_step.float()
+        valid_diff2 = self._has_prev2_step.float()
         da = self._curr_action - self._prev_action
-        r_smooth = -rw.w_action_smooth * torch.mean(da * da, dim=-1) * valid_diff - rw.w_action_mag * torch.mean(
-            self._curr_action * self._curr_action, dim=-1
+        dda = self._curr_action - 2.0 * self._prev_action + self._prev2_action
+        r_smooth = (
+            -rw.w_action_smooth * torch.mean(da * da, dim=-1) * valid_diff
+            - rw.w_action_jerk * torch.mean(dda * dda, dim=-1) * valid_diff2
+            - rw.w_action_mag * torch.mean(self._curr_action[:, 0:3] * self._curr_action[:, 0:3], dim=-1)
         )
         ang_acc = (omega_true - self._prev_omega_true) / self.policy_dt
         r_acc = -rw.w_ang_acc * torch.mean((ang_acc / (rw.s_ang_acc_deg_s2 * DEG2RAD)) ** 2, dim=-1) * valid_diff
@@ -500,6 +509,7 @@ class HierarchicalFlightEnv(DirectRLEnv):
         r_alive = torch.full_like(r_rate, rw.r_alive)
         r_crash = -rw.early_termination_penalty * self.reset_terminated.float()
 
+        self._has_prev2_step.copy_(self._has_prev_step)
         self._has_prev_step.fill_(True)
         total = torch.nan_to_num(
             r_rate + r_pos_settle + r_smooth + r_acc + r_sat + r_alive + r_crash,
@@ -690,6 +700,8 @@ class HierarchicalFlightEnv(DirectRLEnv):
             self.mass_scale[env_ids] = torch.tensor([self._eval_specs[i].mass_scale for i in ids_cpu], device=self.device)
             self.inertia_scale[env_ids] = torch.tensor([self._eval_specs[i].inertia_scale for i in ids_cpu], device=self.device)
             self.thrust_coeff[env_ids] = torch.tensor([self._eval_specs[i].thrust_coeff for i in ids_cpu], device=self.device)
+            self.motor_asym[env_ids] = 1.0
+            self.battery_sag_rate[env_ids] = 0.0
             self.thrust_exp[env_ids] = torch.tensor([self._eval_specs[i].thrust_exp for i in ids_cpu], device=self.device)
             self.motor_tau[env_ids] = torch.tensor([self._eval_specs[i].motor_tau for i in ids_cpu], device=self.device)
             self.com_offset[env_ids] = torch.tensor([self._eval_specs[i].com_offset for i in ids_cpu], device=self.device)
@@ -724,6 +736,8 @@ class HierarchicalFlightEnv(DirectRLEnv):
                 self.mass_scale[env_ids] = _blend((n,), *dr.mass_scale_range, 1.0)
                 self.inertia_scale[env_ids] = _blend((n, 3), *dr.inertia_scale_range, 1.0)
                 self.thrust_coeff[env_ids] = _blend((n,), *dr.thrust_coeff_range, 1.0)
+                self.motor_asym[env_ids] = _blend((n, 4), *dr.motor_asym_range, 1.0)
+                self.battery_sag_rate[env_ids] = _u((n,), *dr.battery_sag_rate_range) * s
                 self.thrust_exp[env_ids] = _blend((n,), *dr.thrust_exp_range, pt.thrust_exponent_nom)
                 self.motor_tau[env_ids] = _blend((n,), *dr.motor_tau_range_s, pt.motor_tau_nom)
                 com_xy = _u((n, 2), -dr.com_offset_xy_m * s, dr.com_offset_xy_m * s)
@@ -737,6 +751,8 @@ class HierarchicalFlightEnv(DirectRLEnv):
                 self.mass_scale[env_ids] = 1.0
                 self.inertia_scale[env_ids] = 1.0
                 self.thrust_coeff[env_ids] = 1.0
+                self.motor_asym[env_ids] = 1.0
+                self.battery_sag_rate[env_ids] = 0.0
                 self.thrust_exp[env_ids] = pt.thrust_exponent_nom
                 self.motor_tau[env_ids] = pt.motor_tau_nom
                 self.com_offset[env_ids] = 0.0
@@ -814,6 +830,8 @@ class HierarchicalFlightEnv(DirectRLEnv):
         self.fc.reset_idx(
             env_ids,
             thrust_coeff=self.thrust_coeff[env_ids],
+            motor_asym=self.motor_asym[env_ids],
+            battery_sag_rate=self.battery_sag_rate[env_ids],
             thrust_exp=self.thrust_exp[env_ids],
             motor_tau=self.motor_tau[env_ids],
             com_offset=self.com_offset[env_ids],
@@ -844,9 +862,11 @@ class HierarchicalFlightEnv(DirectRLEnv):
                     crng.uniform(-sn.vel_bias_m_s, sn.vel_bias_m_s, size=3), dtype=torch.float32, device=self.device
                 )
 
+        self._prev2_action[env_ids] = 0.0
         self._prev_action[env_ids] = 0.0
         self._curr_action[env_ids] = 0.0
         self._has_prev_step[env_ids] = False
+        self._has_prev2_step[env_ids] = False
         self._prev_omega_true[env_ids] = 0.0
         self._diverge_steps[env_ids] = 0
         self.last_failure_code[env_ids] = 0

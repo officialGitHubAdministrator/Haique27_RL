@@ -75,9 +75,12 @@ class OuterLoopConfig:
     kv_xy: float = 7.2  # 1/s -> high-damping velocity loop (0-2 cm overshoot on hard sprints!)
     v_max_xy: float = 6.0  # m/s -> agile horizontal cruise speed
     a_brake_xy: float = 4.5  # m/s^2 -> accounts for 45-deg attitude flip-around time -> dead-stop braking!
-    # Unprivileged horizontal Velocity Disturbance Observer (estimates wind + drag during flight!)
-    dob_gain_xy: float = 2.4  # 1/s -> 0.42 s time constant (smooth + fast)
-    dob_limit_m_s2: float = 5.0  # m/s^2 -> cancels up to 6.0 N steady wind
+    # Unprivileged 3D Velocity Disturbance Observer (XY wind+drag + Z mass/battery-sag, outdoor-tuned LPF)
+    dob_gain_xy: float = 2.0  # 1/s -> 0.50 s time constant (smooth against outdoor GPS/baro noise)
+    dob_limit_m_s2: float = 5.0  # m/s^2 -> cancels up to ~5 N steady horizontal wind
+    dob_gain_z: float = 2.0  # 1/s -> 0.50 s vertical sag/mass observer (zero Z droop under battery sag!)
+    dob_limit_z_m_s2: float = 5.0  # m/s^2 -> cancels up to +/-50% vertical mass/battery mismatch
+    dob_lpf_alpha: float = 0.12  # 100 Hz output LPF (tau ~ 0.08 s) rejecting outdoor GPS/baro velocity noise
     # Gentle near-target residual integral (clears sub-deg EKF2 tilt-bias droop)
     ki_xy: float = 1.60  # 1/s^3
     int_xy_limit_m_s2: float = 2.0  # m/s^2
@@ -103,6 +106,7 @@ class FlightControllerConfig:
     residual_thrust_frac: float = 0.35  # +/-35% of m_nom * g (handles +/-15% mass + +/-10% thrust DR + gusts)
     # Flight-controller hard safety gates (Proposal Innovation 1)
     rate_cmd_clip_deg_s: float = 240.0
+    action_lpf_cutoff_hz: float = 0.0  # disabled: CAPS + 2nd-order jerk achieves smooth output with zero phase lag
     thrust_min_frac: float = 0.20  # fraction of m_nom * g
     thrust_max_frac: float = 0.85  # fraction of 4 * motor_f_max (keeps 15% torque authority)
     max_delay_steps: int = 4  # supports 0, 1, 2, 3 steps (0-30 ms)
@@ -128,10 +132,10 @@ class SensorNoiseConfig:
     yaw_bias_init_deg: float = 5.0
     yaw_drift_rate_deg_s: float = 0.80
     yaw_white_deg: float = 0.80
-    pos_white_m: float = 0.015
-    pos_bias_m: float = 0.015
-    vel_white_m_s: float = 0.06
-    vel_bias_m_s: float = 0.05
+    pos_white_m: float = 0.035  # outdoor GPS + baro/rangefinder noise
+    pos_bias_m: float = 0.030
+    vel_white_m_s: float = 0.10
+    vel_bias_m_s: float = 0.06
 
 
 @dataclass
@@ -148,7 +152,7 @@ class ScalingConfig:
     mass_dr_scale: float = 0.20
     inertia_dr_scale: float = 0.25
     thrust_dr_scale: float = 0.15
-    com_dr_scale_m: float = 0.005
+    com_dr_scale_m: float = 0.012
     tau_dr_scale: float = 0.40
     delay_dr_scale: float = 3.0
 
@@ -165,17 +169,19 @@ class DomainRandAndDisturbanceConfig:
     mass_scale_range: tuple[float, float] = (0.85, 1.15)  # +/-15%
     inertia_scale_range: tuple[float, float] = (0.80, 1.20)  # +/-20%
     thrust_coeff_range: tuple[float, float] = (0.90, 1.10)  # +/-10%
+    motor_asym_range: tuple[float, float] = (0.94, 1.06)  # +/-6% independent per-motor efficiency asymmetry
+    battery_sag_rate_range: tuple[float, float] = (0.0, 0.0167)  # up to ~20% slow voltage sag (->0.80x) over 12s
     thrust_exp_range: tuple[float, float] = (1.75, 2.05)  # nonlinear thrust curve variation
     motor_tau_range_s: tuple[float, float] = (0.020, 0.035)  # 20-35 ms
-    com_offset_xy_m: float = 0.004  # +/-4 mm
-    com_offset_z_m: float = 0.003  # +/-3 mm
+    com_offset_xy_m: float = 0.012  # +/-12 mm (real velcro battery strap offset tolerance)
+    com_offset_z_m: float = 0.006  # +/-6 mm
     aero_scale_range: tuple[float, float] = (0.70, 1.30)  # +/-30% drag & flapping
-    delay_steps_choices: tuple[int, ...] = (0, 1, 2)  # 0, 10, 20 ms
+    delay_steps_choices: tuple[int, ...] = (0, 1, 2, 3)  # 0, 10, 20, 30 ms real UART/DDS jitter
 
-    # Composite external disturbances (continuous wind + force pushes + torque impulses)
+    # Composite external disturbances (stronger outdoor wind + gusts + force pushes + torque impulses)
     enable_disturbances: bool = True
-    wind_const_max_n: float = 2.5  # steady crosswind up to 2.5 N (~5 m/s)
-    wind_ou_sigma_n: float = 0.8  # OU gust intensity
+    wind_const_max_n: float = 3.5  # outdoor steady crosswind up to 3.5 N (~36% of 0.974 kg weight)
+    wind_ou_sigma_n: float = 1.2  # outdoor OU gust intensity
     wind_ou_theta: float = 1.5  # 1/s mean reversion
     force_push_prob: float = 0.50  # 50% episodes get 1-2 force pushes
     force_push_range_n: tuple[float, float] = (3.0, 5.5)  # 0.25-0.46g push
@@ -206,10 +212,11 @@ class RewardConfig:
     s_settle_vel_m_s: float = 0.12
     w_pos_coarse: float = 0.25
     s_pos_coarse_m: float = 1.50
-    # Regularization & safety
-    w_action_smooth: float = 0.03
+    # Regularization & safety (enhanced 1st+2nd order smoothness for quiet/cool 7-inch motors; a_3 exempt from mag)
+    w_action_smooth: float = 0.30
+    w_action_jerk: float = 0.15
     w_action_mag: float = 0.008
-    w_ang_acc: float = 0.005
+    w_ang_acc: float = 0.020
     s_ang_acc_deg_s2: float = 800.0
     w_motor_sat: float = 0.05
     r_alive: float = 0.10
@@ -276,6 +283,11 @@ class PPOConfig:
     num_steps_per_env: int = 32  # proven high-update-rate rollout (16,384 steps/iter)
     clip_actions: float = 1.0
     save_interval: int = 100
+    # CAPS (Conditioning for Action Policy Smoothness) + exact FLU Left-Right & Front-Back mirror symmetry
+    caps_temporal_coef: float = 0.40
+    caps_spatial_coef: float = 0.25
+    caps_spatial_std: float = 0.03
+    caps_symmetry_coef: float = 0.25
     # Stage iteration budgets (512 * 32 = 16,384 transitions/iter)
     stage1_iters: int = 300  # 4.92M steps (Baseline: zero wind/DR stable hover + P2P + bench)
     stage2_iters: int = 520  # 8.52M steps (DR + Disturbance Rejection)
@@ -286,7 +298,7 @@ class PPOConfig:
 class HierarchicalConfig:
     """Complete frozen configuration for Haique27 three-layer hierarchical RL system."""
 
-    spec_version: str = "hierarchical_v2.1_real974g"
+    spec_version: str = "hierarchical_v3.3_real974g_sym_caps"
     action_history: int = 2  # inherited from report.md A4_B2 (lowest RMSE & variance, OOD delay robust)
     powertrain: PowertrainConfig = field(default_factory=PowertrainConfig)
     outer_loop: OuterLoopConfig = field(default_factory=OuterLoopConfig)
@@ -351,8 +363,8 @@ class HierarchicalConfig:
             cfg.sensor_noise.enable = True
             cfg.task_mix.prob_hover_dist = 0.20
             cfg.task_mix.prob_p2p_waypoints = 0.35
-            cfg.task_mix.prob_smooth_traj = 0.30
-            cfg.task_mix.prob_bench_rate = 0.15
+            cfg.task_mix.prob_smooth_traj = 0.25
+            cfg.task_mix.prob_bench_rate = 0.20
         else:
             raise ValueError(f"Unknown stage={stage}; expected 1, 2, or 3.")
         return cfg

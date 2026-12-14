@@ -6,9 +6,9 @@
   "action_dim": 4,
   "opset": 17,
   "verify_samples": 256,
-  "max_abs_diff": 4.76837158203125e-07,
-  "mean_abs_diff": 4.63687683804892e-08,
+  "max_abs_diff": 5.960464477539062e-07,
+  "mean_abs_diff": 6.479513103840873e-08,
   "parity_passed": true,
-  "cpu_1thread_latency_ms": 0.0105,
-  "realtime_100hz_budget_pct": 0.105
+  "cpu_1thread_latency_ms": 0.0107,
+  "realtime_100hz_budget_pct": 0.107
 }

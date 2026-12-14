@@ -110,12 +110,24 @@ class GeometricOuterLoop:
         self.kr = torch.tensor(ol.kr_att, dtype=torch.float32, device=self.device)
         self.omega_clip = torch.tensor(ol.omega_ref_clip_rad_s, dtype=torch.float32, device=self.device)
 
-        # Unprivileged horizontal Velocity DOB state & small near-target residual integral
-        self.dob_z = torch.zeros(num_envs, 2, device=self.device)
-        self.dob_d_raw = torch.zeros(num_envs, 2, device=self.device)
-        self.dob_d_hat = torch.zeros(num_envs, 2, device=self.device)
-        self.last_a_model_xy = torch.zeros(num_envs, 2, device=self.device)
+        # Unprivileged 3D Velocity DOB state (XY wind+drag + Z mass/battery-sag) & small near-target XY integral
+        self.dob_z = torch.zeros(num_envs, 3, device=self.device)
+        self.dob_d_raw = torch.zeros(num_envs, 3, device=self.device)
+        self.dob_d_hat = torch.zeros(num_envs, 3, device=self.device)
+        self.last_a_model = torch.zeros(num_envs, 3, device=self.device)
         self.dob_initialized = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
+        self.dob_gain_vec = torch.tensor(
+            [float(ol.dob_gain_xy), float(ol.dob_gain_xy), float(ol.dob_gain_z)],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.dob_lim_vec = torch.tensor(
+            [float(ol.dob_limit_m_s2), float(ol.dob_limit_m_s2), float(ol.dob_limit_z_m_s2)],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.dob_lpf_alpha = float(ol.dob_lpf_alpha)
+        self.g_vec = torch.tensor([0.0, 0.0, self.g], dtype=torch.float32, device=self.device)
         self.int_xy = torch.zeros(num_envs, 2, device=self.device)
 
     def set_agility_profile(self, name: str) -> None:
@@ -137,7 +149,7 @@ class GeometricOuterLoop:
         self.dob_z[env_ids] = 0.0
         self.dob_d_raw[env_ids] = 0.0
         self.dob_d_hat[env_ids] = 0.0
-        self.last_a_model_xy[env_ids] = 0.0
+        self.last_a_model[env_ids] = 0.0
         self.dob_initialized[env_ids] = False
         self.int_xy[env_ids] = 0.0
 
@@ -166,29 +178,32 @@ class GeometricOuterLoop:
         R_wb = rot_matrix_from_quat_wxyz(q_wb_meas_wxyz)
         b3_cur = R_wb[:, :, 2]
 
-        # 1. Unprivileged Velocity Momentum DOB (estimates steady wind + aero drag in ~0.33 s even at high speed)
-        l_dob = float(ol.dob_gain_xy)
-        d_lim = float(ol.dob_limit_m_s2)
-        v_xy = vel_world_meas[:, :2]
+        # 1. Unprivileged 3D Velocity Momentum DOB (XY steady wind+drag + Z mass/battery-sag in ~0.5 s)
+        l_dob = self.dob_gain_vec
+        d_lim = self.dob_lim_vec
+        v_w = vel_world_meas
+        v_xy = v_w[:, :2]
         init_now = (~self.dob_initialized) & active_mask
         if bool(init_now.any()):
-            self.dob_z.copy_(torch.where(init_now.unsqueeze(-1), l_dob * v_xy, self.dob_z))
-            self.dob_d_raw.copy_(torch.where(init_now.unsqueeze(-1), torch.zeros_like(self.dob_d_raw), self.dob_d_raw))
-            self.dob_d_hat.copy_(torch.where(init_now.unsqueeze(-1), torch.zeros_like(self.dob_d_hat), self.dob_d_hat))
+            m3_init = init_now.unsqueeze(-1)
+            self.dob_z.copy_(torch.where(m3_init, l_dob * v_w, self.dob_z))
+            self.dob_d_raw.copy_(torch.where(m3_init, torch.zeros_like(self.dob_d_raw), self.dob_d_raw))
+            self.dob_d_hat.copy_(torch.where(m3_init, torch.zeros_like(self.dob_d_hat), self.dob_d_hat))
             self.dob_initialized.copy_(self.dob_initialized | init_now)
 
         upd_dob = active_mask & (~init_now)
         if bool(upd_dob.any()):
-            z_pred = self.dob_z + l_dob * (self.last_a_model_xy + self.dob_d_raw) * self.dt
-            d_raw = l_dob * v_xy - z_pred
+            z_pred = self.dob_z + l_dob * (self.last_a_model + self.dob_d_raw) * self.dt
+            d_raw = l_dob * v_w - z_pred
             d_clamped = torch.clamp(d_raw, -d_lim, d_lim)
-            # Back-calculate z on saturation for zero observer windup; smooth d_hat with 0.06 s LPF to reject EKF2 vel noise
-            z_anti = l_dob * v_xy - d_clamped
-            d_filt = 0.85 * self.dob_d_hat + 0.15 * d_clamped
-            m2 = upd_dob.unsqueeze(-1)
-            self.dob_z.copy_(torch.where(m2, z_anti, self.dob_z))
-            self.dob_d_raw.copy_(torch.where(m2, d_clamped, self.dob_d_raw))
-            self.dob_d_hat.copy_(torch.where(m2, d_filt, self.dob_d_hat))
+            # Back-calculate z on saturation for zero observer windup; smooth d_hat to reject outdoor GPS/baro noise
+            z_anti = l_dob * v_w - d_clamped
+            a_lpf = self.dob_lpf_alpha
+            d_filt = (1.0 - a_lpf) * self.dob_d_hat + a_lpf * d_clamped
+            m3 = upd_dob.unsqueeze(-1)
+            self.dob_z.copy_(torch.where(m3, z_anti, self.dob_z))
+            self.dob_d_raw.copy_(torch.where(m3, d_clamped, self.dob_d_raw))
+            self.dob_d_hat.copy_(torch.where(m3, d_filt, self.dob_d_hat))
 
         # 2. Gentle near-target residual integral (eliminates tiny EKF2 tilt-bias droop without windup)
         near_xy = (
@@ -203,11 +218,11 @@ class GeometricOuterLoop:
         )
         self.int_xy.copy_(torch.where(near_xy.unsqueeze(-1), int_next, self.int_xy))
 
-        # 3. PX4-style Sqrt-P Position -> Velocity Cascade (XY and Z)
+        # 3. PX4-style Sqrt-P Position -> Velocity Cascade (XY and Z, with 3D DOB feed-forward!)
         v_cmd_xy = _sqrt_velocity_law_2d(
             p_err[:, :2], kp=self.kp_pos_xy, a_brake=self.a_brake_xy, v_max=self.v_max_xy
         ) + vel_ref[:, :2]
-        a_xy = self.kv_xy * (v_cmd_xy - v_xy) - self.dob_d_hat + self.int_xy + acc_ref[:, :2]
+        a_xy = self.kv_xy * (v_cmd_xy - v_xy) - self.dob_d_hat[:, :2] + self.int_xy + acc_ref[:, :2]
         a_xy_norm = torch.linalg.norm(a_xy, dim=-1, keepdim=True)
         a_xy_scale = torch.clamp(self.a_xy_max / a_xy_norm.clamp(min=1.0e-6), max=1.0)
         a_xy = a_xy * a_xy_scale
@@ -216,7 +231,7 @@ class GeometricOuterLoop:
             p_err[:, 2], kp=self.kp_pos_z, a_brake=self.a_brake_z, v_max=self.v_max_z
         ) + vel_ref[:, 2]
         a_z = torch.clamp(
-            self.kv_z * (v_cmd_z - vel_world_meas[:, 2]) + acc_ref[:, 2],
+            self.kv_z * (v_cmd_z - v_w[:, 2]) - self.dob_d_hat[:, 2] + acc_ref[:, 2],
             ol.acc_z_min,
             ol.acc_z_max,
         )
@@ -237,9 +252,9 @@ class GeometricOuterLoop:
         t_ref = torch.sum(f_des * b3_cur, dim=-1)
         t_ref = torch.clamp(t_ref, min=0.25 * self.t_nom, max=0.82 * self.t_max_nom)
 
-        # Store nominal thrust-projected horizontal acceleration for next step's DOB update
-        a_model_xy = (t_ref / self.m_nom).unsqueeze(-1) * b3_cur[:, :2]
-        self.last_a_model_xy.copy_(torch.where(active_mask.unsqueeze(-1), a_model_xy, torch.zeros_like(a_model_xy)))
+        # Store nominal 3D thrust-projected acceleration (a_model = (T_ref/m_nom)*b3_cur - [0,0,g]) for next DOB step
+        a_model = (t_ref / self.m_nom).unsqueeze(-1) * b3_cur - self.g_vec
+        self.last_a_model.copy_(torch.where(active_mask.unsqueeze(-1), a_model, torch.zeros_like(a_model)))
 
         # SO(3) attitude error e_R = 0.5 * vee(R_des^T R_wb - R_wb^T R_des)
         r_err = torch.matmul(R_des.transpose(-1, -2), R_wb)

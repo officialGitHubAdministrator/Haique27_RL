@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 
@@ -44,6 +45,9 @@ class HierarchicalFlightController:
         self.t_min_gate = fc.thrust_min_frac * self.t_nom
         self.t_max_gate = fc.thrust_max_frac * self.t_max_nom
         self.d_alpha = min(1.0, self.dt_phys / max(fc.rate_d_tau, 1.0e-5))
+        fc_hz = float(fc.action_lpf_cutoff_hz)
+        self.action_lpf_alpha = 1.0 - math.exp(-2.0 * math.pi * fc_hz * cfg.policy_dt) if fc_hz > 0.0 else 1.0
+        self.action_filt = torch.zeros(num_envs, ACTION_DIM, device=self.device)
 
         lx, ly, kt = pt.motor_lx, pt.motor_ly, pt.yaw_torque_coeff
         self.B = torch.tensor(
@@ -88,6 +92,9 @@ class HierarchicalFlightController:
 
         # Per-episode DR powertrain & aerodynamic parameters
         self.thrust_coeff = torch.ones(num_envs, device=self.device)
+        self.motor_asym = torch.ones(num_envs, 4, device=self.device)
+        self.battery_sag_rate = torch.zeros(num_envs, device=self.device)
+        self.battery_scale = torch.ones(num_envs, device=self.device)
         self.thrust_exp = torch.full((num_envs,), self.exp_nom, device=self.device)
         self.motor_tau = torch.full((num_envs,), pt.motor_tau_nom, device=self.device)
         self.motor_alpha = torch.full(
@@ -103,6 +110,8 @@ class HierarchicalFlightController:
         env_ids: torch.Tensor,
         *,
         thrust_coeff: torch.Tensor | None = None,
+        motor_asym: torch.Tensor | None = None,
+        battery_sag_rate: torch.Tensor | None = None,
         thrust_exp: torch.Tensor | None = None,
         motor_tau: torch.Tensor | None = None,
         com_offset: torch.Tensor | None = None,
@@ -114,6 +123,7 @@ class HierarchicalFlightController:
         self.ctbr_queue[env_ids] = 0.0
         self.ctbr_queue[env_ids, :, 3] = self.t_nom
         self.act_queue[env_ids] = 0.0
+        self.action_filt[env_ids] = 0.0
         self.ctbr_issued[env_ids] = 0.0
         self.ctbr_issued[env_ids, 3] = self.t_nom
         self.ctbr_exec[env_ids] = 0.0
@@ -128,6 +138,9 @@ class HierarchicalFlightController:
         self.motor_u[env_ids] = self._hover_u
 
         self.thrust_coeff[env_ids] = 1.0 if thrust_coeff is None else thrust_coeff
+        self.motor_asym[env_ids] = 1.0 if motor_asym is None else motor_asym
+        self.battery_sag_rate[env_ids] = 0.0 if battery_sag_rate is None else battery_sag_rate
+        self.battery_scale[env_ids] = 1.0
         self.thrust_exp[env_ids] = self.exp_nom if thrust_exp is None else thrust_exp
         tau_val = (
             torch.full((env_ids.numel(),), self.cfg.powertrain.motor_tau_nom, device=self.device)
@@ -152,8 +165,13 @@ class HierarchicalFlightController:
         action_clipped: torch.Tensor,
         is_bench: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compose bounded CTBR setpoint from outer loop + RL residual, advance Offboard delay queue."""
-        a = torch.clamp(action_clipped, -1.0, 1.0)
+        """Compose bounded CTBR setpoint from outer loop + in-loop LPF RL residual, advance delay queue."""
+        a_raw = torch.clamp(action_clipped, -1.0, 1.0)
+        if self.action_lpf_alpha < 1.0:
+            self.action_filt.copy_(self.action_filt + self.action_lpf_alpha * (a_raw - self.action_filt))
+            a = self.action_filt
+        else:
+            a = a_raw
         omega_cmd = torch.clamp(omega_ref + self.res_rate_scale * a[:, 0:3], -self.rate_clip, self.rate_clip)
         # In bench mode, keep thrust channel governed by thrust_ref (shared altitude hold); in flight mode RL adds a[:,3]
         t_delta = torch.where(is_bench, torch.zeros_like(thrust_ref), self.res_thrust_scale * a[:, 3])
@@ -219,11 +237,15 @@ class HierarchicalFlightController:
         self.rate_integral.copy_(torch.where(saturated.unsqueeze(-1), self.rate_integral, i_cand))
 
         # 3. Nonlinear inverse nominal throttle mapping -> 1st-order ESC/motor lag -> actual nonlinear thrust
+        #    Includes slow in-flight battery voltage sag + per-motor individual efficiency asymmetry
+        self.battery_scale.copy_((self.battery_scale - self.battery_sag_rate * self.dt_phys).clamp(min=0.75))
         u_cmd = torch.clamp((f_cmd_sat - self.f_min) / self.f_span, 0.0, 1.0).pow(1.0 / self.exp_nom)
         self.motor_u.copy_(self.motor_u + self.motor_alpha.unsqueeze(-1) * (u_cmd - self.motor_u))
         f_eff = (
-            self.f_min + self.f_span * self.motor_u.clamp(0.0, 1.0).pow(self.thrust_exp.unsqueeze(-1))
-        ) * self.thrust_coeff.unsqueeze(-1)
+            (self.f_min + self.f_span * self.motor_u.clamp(0.0, 1.0).pow(self.thrust_exp.unsqueeze(-1)))
+            * (self.thrust_coeff * self.battery_scale).unsqueeze(-1)
+            * self.motor_asym
+        )
         wrench_act = torch.matmul(f_eff, self.B.T)
         thrust_act = wrench_act[:, 0]
         torque_motors = wrench_act[:, 1:4]

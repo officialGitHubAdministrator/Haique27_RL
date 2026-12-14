@@ -17,7 +17,26 @@ import torch
 
 from haique27_rl.utils.sysinfo import collect_system_info
 
-from haique27_rl.envs.config import ACTION_DIM, CRITIC_DIM, HierarchicalConfig
+from haique27_rl.envs.config import ACTION_DIM, CRITIC_DIM, STATE_HISTORY_FRAMES, HierarchicalConfig
+
+
+def build_flu_symmetry_masks(
+    action_history: int, device: torch.device | str = "cpu"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact FLU rigid-body mirror masks for Left-Right (XZ plane, y->-y) and Front-Back (YZ plane, x->-x)."""
+    frame_lr = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0]
+    act_lr = [-1.0, 1.0, -1.0, 1.0]
+    frame_fb = [-1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
+    act_fb = [1.0, -1.0, -1.0, 1.0]
+    obs_lr = frame_lr * STATE_HISTORY_FRAMES + act_lr * int(action_history)
+    obs_fb = frame_fb * STATE_HISTORY_FRAMES + act_fb * int(action_history)
+    dev = torch.device(device)
+    return (
+        torch.tensor(obs_lr, dtype=torch.float32, device=dev),
+        torch.tensor(act_lr, dtype=torch.float32, device=dev),
+        torch.tensor(obs_fb, dtype=torch.float32, device=dev),
+        torch.tensor(act_fb, dtype=torch.float32, device=dev),
+    )
 from haique27_rl.envs.haique27_env_cfg import build_ppo_runner_cfg
 
 
@@ -195,7 +214,7 @@ def train_stage(
     _set_seeds(seed + stage * 100)
 
     env_cfg = build_env_cfg(h_cfg, num_envs=h_cfg.ppo.num_envs, eval_mode=False, seed=seed + stage * 100)
-    warm_std = {1: h_cfg.ppo.init_noise_std, 2: 0.22, 3: 0.15}[stage]
+    warm_std = {1: h_cfg.ppo.init_noise_std, 2: 0.22, 3: 0.10}[stage]
 
     t0 = time.perf_counter()
     status: dict[str, Any] = {}
@@ -216,7 +235,7 @@ def train_stage(
             init_std_override=warm_std,
         )
         # Flat LR for first 65% of stage (fast feature learning), smooth cosine decay to 25% in final 35% (zero late drift)
-        stage_lr = {1: 3.0e-4, 2: 3.0e-4, 3: 1.5e-4}[stage]
+        stage_lr = {1: 3.0e-4, 2: 3.0e-4, 3: 1.0e-4}[stage]
         ppo_cfg.algorithm.learning_rate = stage_lr
         tb_dir = stage_dir / "tb"
         runner = create_rsl_rl_runner(vec_env, ppo_cfg, log_dir=str(tb_dir))
@@ -225,9 +244,52 @@ def train_stage(
 
         orig_update = runner.alg.update
         upd_step = [0]
+        caps_t = float(h_cfg.ppo.caps_temporal_coef)
+        caps_s = float(h_cfg.ppo.caps_spatial_coef)
+        caps_std = float(h_cfg.ppo.caps_spatial_std)
+        caps_sym = float(h_cfg.ppo.caps_symmetry_coef)
+        obs_lr, act_lr, obs_fb, act_fb = build_flu_symmetry_masks(h_cfg.action_history, device=str(env.device))
 
-        def _cosine_lr_update():
+        def _cosine_lr_and_caps_update():
+            obs_seq = None
+            dones_seq = None
+            if (caps_t > 0.0 or caps_s > 0.0 or caps_sym > 0.0) and hasattr(runner.alg, "storage"):
+                try:
+                    obs_seq = runner.alg.storage.observations["policy"].detach().clone()
+                    dones_seq = runner.alg.storage.dones.detach().clone()
+                except Exception:
+                    obs_seq = None
+
             res = orig_update()
+
+            if obs_seq is not None and obs_seq.ndim == 3 and obs_seq.shape[0] >= 2 and hasattr(runner.alg.actor, "mlp"):
+                T_s, N_s, D_s = obs_seq.shape
+                mlp = runner.alg.actor.mlp
+                flat_obs = obs_seq.reshape(T_s * N_s, D_s)
+                mu_flat = mlp(flat_obs)
+                mu_all = mu_flat.reshape(T_s, N_s, -1)
+                loss_caps = torch.tensor(0.0, device=obs_seq.device)
+                if caps_t > 0.0:
+                    not_done = (1.0 - dones_seq[:-1].float()).reshape(T_s - 1, N_s, 1)
+                    diff_t = (mu_all[1:] - mu_all[:-1]).pow(2) * not_done
+                    loss_caps = loss_caps + caps_t * (diff_t.sum() / not_done.sum().clamp(min=1.0) / mu_all.shape[-1])
+                if caps_s > 0.0:
+                    noise = torch.randn_like(flat_obs) * caps_std
+                    mu_pert = mlp(flat_obs + noise)
+                    loss_caps = loss_caps + caps_s * (mu_flat - mu_pert).pow(2).mean()
+                if caps_sym > 0.0:
+                    mu_lr = mlp(flat_obs * obs_lr)
+                    mu_fb = mlp(flat_obs * obs_fb)
+                    loss_sym = 0.5 * (
+                        (mu_lr - mu_flat * act_lr).pow(2).mean()
+                        + (mu_fb - mu_flat * act_fb).pow(2).mean()
+                    )
+                    loss_caps = loss_caps + caps_sym * loss_sym
+                runner.alg.optimizer.zero_grad()
+                loss_caps.backward()
+                torch.nn.utils.clip_grad_norm_(mlp.parameters(), h_cfg.ppo.max_grad_norm)
+                runner.alg.optimizer.step()
+
             upd_step[0] += 1
             frac = min(1.0, upd_step[0] / max(iters, 1))
             if frac <= 0.65:
@@ -240,7 +302,7 @@ def train_stage(
                 pg["lr"] = lr_now
             return res
 
-        runner.alg.update = _cosine_lr_update
+        runner.alg.update = _cosine_lr_and_caps_update
         # Stagger initial episode lengths across 512 envs so rollout batches stay smooth & stationary
         runner.learn(num_learning_iterations=iters, init_at_random_ep_len=True)
         final_ckpt = stage_dir / "model_final.pt"

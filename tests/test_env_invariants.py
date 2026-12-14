@@ -91,5 +91,18 @@ class TestEnvInvariants(unittest.TestCase):
         self.assertTrue(bool((rg.mode == MODE_BENCH_RATE).any()))
 
 
+    def test_flu_symmetry_masks_algebraic_invariants(self):
+        from haique27_rl.envs.agents.rsl_rl_ppo_cfg import build_flu_symmetry_masks
+
+        obs_lr, act_lr, obs_fb, act_fb = build_flu_symmetry_masks(action_history=2, device="cpu")
+        self.assertEqual(tuple(obs_lr.shape), (56,))
+        self.assertEqual(tuple(act_lr.shape), (4,))
+        self.assertTrue(torch.equal(obs_lr * obs_lr, torch.ones(56)))
+        self.assertTrue(torch.equal(obs_fb * obs_fb, torch.ones(56)))
+        rot180_frame = torch.tensor([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0])
+        self.assertTrue(torch.equal((obs_lr * obs_fb)[:12], rot180_frame))
+        self.assertTrue(torch.equal(act_lr * act_fb, torch.tensor([-1.0, -1.0, 1.0, 1.0])))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,14 @@
+{
+  "checkpoint": "/home/fuker/\u4e0b\u8f7d/My first drone/Haique27_RL_branch/logs/train_hierarchical_agile/model_stage2_quiet_hover.pt",
+  "onnx_path": "/home/fuker/\u4e0b\u8f7d/My first drone/Haique27_RL_branch/logs/train_hierarchical_agile/policy_stage2_quiet_hover.onnx",
+  "onnx_size_kb": 188.89,
+  "obs_dim": 56,
+  "action_dim": 4,
+  "opset": 17,
+  "verify_samples": 256,
+  "max_abs_diff": 5.364418029785156e-07,
+  "mean_abs_diff": 5.877063813386485e-08,
+  "parity_passed": true,
+  "cpu_1thread_latency_ms": 0.0107,
+  "realtime_100hz_budget_pct": 0.107
+}

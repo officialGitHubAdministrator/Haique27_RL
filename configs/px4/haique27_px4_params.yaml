@@ -23,5 +23,8 @@ outer_loop_agile_defaults:
   max_tilt_deg: 45.0
   v_max_xy_m_s: 6.0
   a_brake_xy_m_s2: 4.5
-  dob_gain_xy_hz: 2.4
+  dob_gain_xy_hz: 2.0
   dob_limit_m_s2: 5.0
+  dob_gain_z_hz: 2.0
+  dob_limit_z_m_s2: 5.0
+  dob_lpf_alpha: 0.12
